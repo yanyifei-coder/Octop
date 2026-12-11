@@ -1,0 +1,23 @@
+# CNB 云原生配置：Octop 自托管 AI 助手
+# 文档：https://docs.cnb.cool/zh/workspaces/intro.html
+
+$:
+  vscode:
+    - docker:
+        image: cnbcool/default-dev-env:latest
+      services:
+        - vscode
+      stages:
+        - name: 安装后端依赖
+          script:
+            - apt-get update -qq && apt-get install -y -qq gcc linux-libc-dev > /dev/null
+            - cd /workspace/Octop && uv sync --no-dev
+        - name: 构建 Web 控制台
+          script:
+            - cd /workspace/Octop/dashboard && npm ci --silent && NODE_ENV=production NODE_OPTIONS="--max-old-space-size=4096" npm run build
+            - ls src/octop/dashboard/index.html
+        - name: 启动 Octop 服务
+          script:
+            - cd /workspace/Octop && (nohup uv run octop run --host 0.0.0.0 --port 8686 > /workspace/octop.log 2>&1 &)
+            - sleep 10
+            - curl -s -o /dev/null -w "Octop HTTP %{http_code}\n" http://127.0.0.1:8686/api/setup/status
