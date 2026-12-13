@@ -21,6 +21,7 @@ def sqlite_store_is_shared(registry: Any, agent_id: str, memory: Any) -> bool:
             cfg=agent_config_from_row(row),
             octop_config=registry._config,
             workspace_dir=workspace_for_agent_row(row, paths=registry._paths),
+            user_id=getattr(row, "user_id", None),
         )
         if backend == "sqlite" and cfg and Path(cfg["db_path"]).expanduser().resolve() == path:
             return True

@@ -46,6 +46,7 @@ from octop.api.common.memory_client import call_memory_rpc
 from octop.api.common.memory_model import validate_memory_model_ref
 from octop.api.deps import current_user, get_server, require_permission
 from octop.infra.agents.manager import memory_extract_supported_options
+from octop.infra.agents.memory.backend import MEMORY_SCOPE_AGENT, MEMORY_SCOPE_USER_AGENT
 from octop.infra.agents.settings.memory_defaults import (
     MAX_EXTRACT_RULE_CHARS,
     GlobalMemoryDefaults,
@@ -64,6 +65,7 @@ router = APIRouter(dependencies=[Depends(require_permission("memory"))])
 # the ``memory`` section, and ``AgentManager._build_harness_config`` reads them
 # back when constructing the agent.
 _EXTRACT_DEFAULTS: dict[str, Any] = {
+    "scope": MEMORY_SCOPE_AGENT,
     "memory_enabled": True,
     "memory_capture_enabled": True,
     "memory_recall_inject_enabled": True,
@@ -207,6 +209,10 @@ class _ExtractConfigBody(BaseModel):
     applies. All fields optional — omitted fields keep their stored value.
     """
 
+    scope: str | None = Field(
+        default=None,
+        description="Memory namespace scope: agent or user_agent. user_agent adds _user_<uid>; changes hot-reload the agent.",
+    )
     memory_enabled: bool | None = None
     memory_capture_enabled: bool | None = Field(
         default=None, description="Automatically record conversation events in memory"
@@ -1053,6 +1059,13 @@ async def put_extract_config(
     fields_set = body.model_fields_set
     patch = body.model_dump(exclude_none=True)
 
+    if "scope" in patch:
+        scope = str(patch["scope"])
+        if scope not in {MEMORY_SCOPE_AGENT, MEMORY_SCOPE_USER_AGENT}:
+            raise HTTPException(
+                status_code=400, detail="scope must be 'agent' or 'user_agent'"
+            )
+        merged["scope"] = scope
     for key in ("memory_enabled", "memory_capture_enabled", "memory_recall_inject_enabled"):
         if key in patch:
             merged[key] = bool(patch[key])

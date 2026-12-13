@@ -26,7 +26,12 @@ from octop.infra.agents.file_checkpoints import (
     delete_thread_checkpoints,
     legacy_checkpoint_root,
 )
-from octop.infra.agents.memory.backend import open_memory_kwargs
+from octop.infra.agents.memory.backend import (
+    MEMORY_SCOPE_USER_AGENT,
+    memory_scope_from_cfg,
+    open_memory_kwargs,
+    resolve_memory_namespace,
+)
 from octop.infra.agents.workspace.dir import (
     agent_host_data_dirs,
     host_system_dir,
@@ -120,6 +125,7 @@ def delete_thread_from_agent_stores(
     workspace_dir: Path,
     paths: Any | None = None,
     reclaim: bool = True,
+    user_id: int | None = None,
 ) -> None:
     """Delete one conversation's checkpoints from Postgres and every SQLite file.
 
@@ -135,12 +141,14 @@ def delete_thread_from_agent_stores(
         octop_config=octop_config,
         workspace_dir=workspace_dir,
         reclaim=reclaim,
+        user_id=user_id,
     )
     _ns, _backend, _backend_config, primary = _memory_location(
         agent_id=agent_id,
         cfg=cfg,
         octop_config=octop_config,
         workspace_dir=workspace_dir,
+        user_id=user_id,
     )
     primary_resolved = primary.resolve() if primary is not None and primary.is_file() else None
     for path in _sqlite_memory_files(
@@ -155,6 +163,7 @@ def delete_thread_from_agent_stores(
             octop_config=octop_config,
             workspace_dir=workspace_dir,
             reclaim=reclaim,
+            user_id=user_id,
         )
     delete_thread_checkpoints(
         workspace_dir,
@@ -180,6 +189,7 @@ def delete_agent_memory_and_checkpoints(
     workspace_dir: Path,
     paths: Any | None = None,
     namespace: str | None = None,
+    user_id: int | None = None,
 ) -> None:
     """Remove one agent's checkpoints and memory rows.
 
@@ -196,6 +206,7 @@ def delete_agent_memory_and_checkpoints(
             octop_config=octop_config,
             workspace_dir=workspace_dir,
             paths=paths,
+            user_id=user_id,
         )
     _purge_agent_memory(
         agent_id=agent_id,
@@ -203,6 +214,7 @@ def delete_agent_memory_and_checkpoints(
         octop_config=octop_config,
         workspace_dir=workspace_dir,
         namespace=namespace,
+        user_id=user_id,
     )
     for path in _sqlite_memory_files(
         cfg,
@@ -231,6 +243,7 @@ def delete_stored_thread(
     octop_config: OctopConfig,
     workspace_dir: Path,
     reclaim: bool = True,
+    user_id: int | None = None,
 ) -> None:
     """Remove ``thread_id`` from the agent's checkpoint store.
 
@@ -245,6 +258,7 @@ def delete_stored_thread(
         cfg=cfg,
         octop_config=octop_config,
         workspace_dir=workspace_dir,
+        user_id=user_id,
     )
     if backend == "sqlite" and (sqlite_path is None or not sqlite_path.is_file()):
         return
@@ -270,6 +284,7 @@ def reclaim_stored_thread(
     cfg: dict[str, Any],
     octop_config: OctopConfig,
     workspace_dir: Path,
+    user_id: int | None = None,
 ) -> None:
     """Best-effort SQLite reclaim after a live harness already deleted the rows."""
     ns, backend, backend_config, sqlite_path = _memory_location(
@@ -277,6 +292,7 @@ def reclaim_stored_thread(
         cfg=cfg,
         octop_config=octop_config,
         workspace_dir=workspace_dir,
+        user_id=user_id,
     )
     if backend != "sqlite" or sqlite_path is None or not sqlite_path.is_file():
         return
@@ -293,6 +309,7 @@ def checkpoint_thread_bytes(
     cfg: dict[str, Any],
     octop_config: OctopConfig,
     workspace_dir: Path,
+    user_id: int | None = None,
 ) -> dict[str, int]:
     """``thread_id -> checkpoint payload bytes`` currently stored for the agent.
 
@@ -305,6 +322,7 @@ def checkpoint_thread_bytes(
         cfg=cfg,
         octop_config=octop_config,
         workspace_dir=workspace_dir,
+        user_id=user_id,
     )
     if backend == "sqlite":
         if sqlite_path is None or not sqlite_path.is_file():
@@ -337,6 +355,7 @@ def gc_orphan_checkpoints(services: Any, *, agent_id: str | None, apply: bool) -
             cfg=cfg,
             octop_config=config,
             workspace_dir=workspace,
+            user_id=getattr(row, "user_id", None),
         )
         if backend == "postgres":
             dsn = str((backend_config or {}).get("dsn") or "")
@@ -353,7 +372,11 @@ def gc_orphan_checkpoints(services: Any, *, agent_id: str | None, apply: bool) -
                 )
             continue
         usage = checkpoint_thread_bytes(
-            agent_id=row.agent_id, cfg=cfg, octop_config=config, workspace_dir=workspace
+            agent_id=row.agent_id,
+            cfg=cfg,
+            octop_config=config,
+            workspace_dir=workspace,
+            user_id=getattr(row, "user_id", None),
         )
         known = services.thread_repo.list_ids_for_agent(row.agent_id)
         orphans = [
@@ -369,6 +392,7 @@ def gc_orphan_checkpoints(services: Any, *, agent_id: str | None, apply: bool) -
                     cfg=cfg,
                     octop_config=config,
                     workspace_dir=workspace,
+                    user_id=getattr(row, "user_id", None),
                 )
         found.extend(orphans)
     return OrphanScan(orphans=found, skipped=skipped)
@@ -422,12 +446,14 @@ def _memory_location(
     cfg: dict[str, Any],
     octop_config: OctopConfig,
     workspace_dir: Path,
+    user_id: int | None = None,
 ) -> tuple[str, str, dict[str, Any] | None, Path | None]:
     ns, backend, backend_config = open_memory_kwargs(
         agent_id=agent_id,
         cfg=cfg,
         octop_config=octop_config,
         workspace_dir=workspace_dir,
+        user_id=user_id,
     )
     sqlite_path: Path | None = None
     if backend == "sqlite":
@@ -510,12 +536,14 @@ def _purge_agent_memory(
     octop_config: OctopConfig,
     workspace_dir: Path,
     namespace: str | None = None,
+    user_id: int | None = None,
 ) -> None:
     ns, backend, backend_config, sqlite_path = _memory_location(
         agent_id=agent_id,
         cfg=cfg,
         octop_config=octop_config,
         workspace_dir=workspace_dir,
+        user_id=user_id,
     )
     if namespace:
         ns = namespace
@@ -629,6 +657,7 @@ def agent_sqlite_freelist_bytes(
     octop_config: OctopConfig,
     workspace_dir: Path,
     paths: Any | None = None,
+    user_id: int | None = None,
 ) -> int:
     """Free-page bytes across this agent's SQLite memory files."""
     found = _sqlite_memory_files(cfg, agent_id=agent_id, paths=paths, workspace_dir=workspace_dir)
@@ -637,6 +666,7 @@ def agent_sqlite_freelist_bytes(
         cfg=cfg,
         octop_config=octop_config,
         workspace_dir=workspace_dir,
+        user_id=user_id,
     )
     if primary is not None:
         found.append(primary)
@@ -714,6 +744,7 @@ def compact_agent_store_file(
     cfg: dict[str, Any],
     octop_config: OctopConfig,
     workspace_dir: Path,
+    user_id: int | None = None,
 ) -> bool:
     """Open this agent's store and compact it. The agent must not be loaded."""
     ns, backend, backend_config, sqlite_path = _memory_location(
@@ -721,6 +752,7 @@ def compact_agent_store_file(
         cfg=cfg,
         octop_config=octop_config,
         workspace_dir=workspace_dir,
+        user_id=user_id,
     )
     if backend != "sqlite":
         return True
@@ -812,14 +844,20 @@ def _store_has_no_checkpoints(exc: BaseException) -> bool:
     )
 
 
-def memory_namespace(agent_id: str) -> str:
+def memory_namespace(
+    agent_id: str,
+    *,
+    cfg: dict[str, Any] | None = None,
+    user_id: int | None = None,
+) -> str:
     """Namespace stored for an agent, matching the memory backends.
 
     octop-memory lowercases the name and replaces every other character with
     ``_`` before using it as a table name. ``Foo-Bar`` and ``foo_bar`` therefore
-    name the same store.
+    name the same store. The ``user_agent`` scope adds ``_user_<uid>``.
     """
-    return re.sub(r"[^a-z0-9_]", "_", f"agent_{agent_id}".lower())
+    raw = resolve_memory_namespace(agent_id=agent_id, cfg=cfg, user_id=user_id)
+    return re.sub(r"[^a-z0-9_]", "_", raw.lower())
 
 
 def runtime_memory_namespace(agent_id: str, peers: list[tuple[str, int, int]]) -> str:
@@ -842,8 +880,16 @@ def runtime_memory_namespace(agent_id: str, peers: list[tuple[str, int, int]]) -
     return f"agent_{agent_id}_{own[2]}"
 
 
-def runtime_memory_namespace_for(agent_id: str, rows: list[Any]) -> str:
+def runtime_memory_namespace_for(
+    agent_id: str,
+    rows: list[Any],
+    *,
+    cfg: dict[str, Any] | None = None,
+    user_id: int | None = None,
+) -> str:
     """:func:`runtime_memory_namespace` from agent rows."""
+    if memory_scope_from_cfg(cfg) == MEMORY_SCOPE_USER_AGENT:
+        return resolve_memory_namespace(agent_id=agent_id, cfg=cfg, user_id=user_id)
     peers = [
         (
             str(row.agent_id),
@@ -885,7 +931,14 @@ def sweep_deleted_residuals(
         }
     rows = repos.agent_repo.list_all(include_disabled=True)
     live_ids = {str(row.agent_id) for row in rows}
-    live_namespaces = {memory_namespace(agent_id) for agent_id in live_ids}
+    live_namespaces = {
+        memory_namespace(
+            str(row.agent_id),
+            cfg=agent_config_from_row(row),
+            user_id=getattr(row, "user_id", None),
+        )
+        for row in rows
+    }
     live_threads: set[str] = set()
     for agent_id in live_ids:
         live_threads |= repos.thread_repo.list_ids_for_agent(agent_id)
@@ -905,6 +958,7 @@ def sweep_deleted_residuals(
             cfg=cfg,
             octop_config=config,
             workspace_dir=workspace,
+            user_id=getattr(row, "user_id", None),
         )
         if backend == "postgres":
             dsn = str((backend_config or {}).get("dsn") or "")

@@ -405,6 +405,26 @@ async def test_extract_config_defaults_then_update(env_with_main_agent) -> None:
 
 
 @pytest.mark.asyncio
+async def test_extract_config_scope_roundtrip(env_with_main_agent) -> None:
+    client, _srv, auth, aid = env_with_main_agent
+    url = f"/api/agents/{aid}/memory/extract-config"
+
+    initial = await client.get(url, headers=auth)
+    assert initial.status_code == 200, initial.text
+    assert initial.json()["scope"] == "agent"
+
+    updated = await client.put(url, headers=auth, json={"scope": "user_agent"})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["scope"] == "user_agent"
+
+    reread = await client.get(url, headers=auth)
+    assert reread.json()["scope"] == "user_agent"
+
+    invalid = await client.put(url, headers=auth, json={"scope": "user"})
+    assert invalid.status_code == 400
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["memory_capture_enabled", "memory_recall_inject_enabled"])
 async def test_extract_config_memory_switch_roundtrip(env_with_main_agent, key: str) -> None:
     import json

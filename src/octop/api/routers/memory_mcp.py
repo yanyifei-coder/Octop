@@ -124,6 +124,7 @@ def _experts(server: OctopServer, user: User) -> list[dict[str, Any]]:
             cfg=cfg,
             octop_config=server.config,
             workspace_dir=workspace,
+            user_id=row.user_id,
         )
         out.append(
             {

@@ -394,6 +394,7 @@ def _read_checkpoint(
         cfg=cfg,
         octop_config=registry.octop_config,
         workspace_dir=workspace,
+        user_id=getattr(row, "user_id", None),
     )
     assert options is not None
     memory = cfg.get("memory")

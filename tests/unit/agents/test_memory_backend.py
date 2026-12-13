@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 
 from octop.config import DatabaseConfig, OctopConfig
-from octop.infra.agents.memory.backend import memory_backend_from_agent_config, open_memory_kwargs
+from octop.infra.agents.memory.backend import (
+    memory_backend_from_agent_config,
+    memory_scope_from_cfg,
+    open_memory_kwargs,
+    resolve_memory_namespace,
+)
 from octop.infra.errors import OctopError
 
 
@@ -94,6 +99,29 @@ def test_use_control_plane_dsn_requires_postgresql() -> None:
             {"memory": {"backend": {"type": "postgres", "use_control_plane_dsn": True}}},
             octop_config=OctopConfig(),
         )
+
+
+def test_memory_scope_defaults_to_agent() -> None:
+    assert memory_scope_from_cfg({}) == "agent"
+    assert memory_scope_from_cfg({"memory": {"scope": "bogus"}}) == "agent"
+
+
+def test_user_agent_namespace_uses_agent_owner() -> None:
+    cfg = {"memory": {"scope": "user_agent"}}
+    assert resolve_memory_namespace(agent_id="a1", cfg=cfg, user_id=7) == "agent_a1_user_7"
+    assert resolve_memory_namespace(agent_id="a1", cfg=cfg, user_id=0) == "agent_a1"
+    assert resolve_memory_namespace(agent_id="a1", cfg=cfg, user_id=None) == "agent_a1"
+
+
+def test_open_memory_kwargs_user_agent_scope(tmp_path: Path) -> None:
+    ns, _backend, _backend_config = open_memory_kwargs(
+        agent_id="a1",
+        cfg={"memory": {"scope": "user_agent"}},
+        octop_config=OctopConfig(),
+        workspace_dir=tmp_path,
+        user_id=7,
+    )
+    assert ns == "agent_a1_user_7"
 
 
 def test_open_memory_kwargs_follows_postgresql_control_plane(tmp_path: Path) -> None:

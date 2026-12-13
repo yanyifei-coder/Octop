@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from octop.api.common.agent import require_agent_owner_row
-from octop.infra.agents.memory.backend import open_memory_kwargs
+from octop.infra.agents.memory.backend import open_memory_kwargs, resolve_memory_namespace
 from octop.infra.agents.workspace.dir import host_system_dir
 from octop.infra.errors import ErrorCode, OctopError
 
@@ -23,9 +23,14 @@ logger = logging.getLogger(__name__)
 _MEMORY_NS_PREFIX = "agent_"
 
 
-def memory_namespace(agent_id: str) -> str:
+def memory_namespace(
+    agent_id: str,
+    *,
+    cfg: dict[str, Any] | None = None,
+    user_id: int | None = None,
+) -> str:
     """Return the memory namespace octop-memory uses for ``agent_id``."""
-    return f"{_MEMORY_NS_PREFIX}{agent_id}"
+    return resolve_memory_namespace(agent_id=agent_id, cfg=cfg, user_id=user_id)
 
 
 def memory_db_path(workspace_dir: Path) -> Path:
@@ -66,6 +71,7 @@ class _MemoryCache:
         self,
         agent_id: str,
         *,
+        namespace: str,
         backend: str,
         backend_config: dict[str, Any] | None,
         fingerprint: str,
@@ -79,7 +85,7 @@ class _MemoryCache:
                 self._entries.move_to_end(agent_id)
                 return cached[0], cached[1]
 
-            ns = memory_namespace(agent_id)
+            ns = namespace
             memory = Memory(
                 namespace=ns,
                 backend=backend,
@@ -124,6 +130,7 @@ def _open_memory_for_agent(server: Any, agent_id: str) -> tuple[Any, Any]:
         cfg=cfg,
         octop_config=server.services.config,
         workspace_dir=workspace,
+        user_id=getattr(row, "user_id", None) if row is not None else None,
     )
     fingerprint = f"{ns}:{backend}:{backend_config}"
     runtime = getattr(server, "app_runtime", None)
@@ -142,6 +149,7 @@ def _open_memory_for_agent(server: Any, agent_id: str) -> tuple[Any, Any]:
             )
     return _CACHE.get_or_open(
         agent_id,
+        namespace=ns,
         backend=backend,
         backend_config=backend_config,
         fingerprint=fingerprint,

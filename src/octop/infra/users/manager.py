@@ -1127,7 +1127,10 @@ class UserManager:
                 namespace=runtime_memory_namespace_for(
                     agent.agent_id,
                     self._services.agent_repo.list_all(include_disabled=True),
+                    cfg=agent_config_from_row(agent),
+                    user_id=agent.user_id,
                 ),
+                user_id=agent.user_id,
             )
 
     def _remove_owned_dirs(self, owned: builtins.list[Any]) -> None:

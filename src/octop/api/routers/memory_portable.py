@@ -139,7 +139,12 @@ async def pack_agent_memory(
         # Resolve the agent's db path and namespace
         workspace = resolve_agent_workspace_dir(server, agent_id)
         db_path = memory_db_path_for_cfg(workspace, _agent_config_dict(server, agent_id))
-        ns = memory_namespace(agent_id)
+        row = server.services.agent_repo.get(agent_id)
+        ns = memory_namespace(
+            agent_id,
+            cfg=_agent_config_dict(server, agent_id),
+            user_id=row.user_id if row is not None else None,
+        )
 
         # Build SourceInfo
         sources = _probe_db(db_path, "agent")

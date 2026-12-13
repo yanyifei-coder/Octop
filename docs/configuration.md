@@ -258,6 +258,23 @@ Control-plane `database` and agent memory are separate layers. Defaults:
 Or point at another DSN with `"type": "postgres", "dsn": "…"`. There is
 no automatic SQLite→PG memory data migration.
 
+### User-scoped agent memory
+
+Agent memory namespace defaults to `agent_<id>`, so an expert's memory is
+shared by everyone who can use that expert. For a personal-instance model
+(one agent row per user), set:
+
+```json
+"memory": { "scope": "user_agent" }
+```
+
+The namespace becomes `agent_<id>_user_<uid>`, where `<uid>` is the agent
+row's owner `user_id`. This is intended for templates that materialize one
+expert instance per user; it does not make a single shared expert per-user
+private. Existing `agent_<id>` memory is not migrated when the scope changes.
+Set the field through `PUT /api/agents/{aid}/memory/extract-config` with
+`{"scope": "user_agent"}`; the agent reloads with the new namespace.
+
 PostgreSQL **extensions** (e.g. `vector`) are instance-level ops, not
 control-plane migrations. Local compose enables `vector` via
 `deploy/docker/postgres/init-vector.sql`; managed databases need a DBA /

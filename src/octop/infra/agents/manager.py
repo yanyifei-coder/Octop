@@ -33,7 +33,12 @@ from octop.infra.agents.acp import (
     install_acp_permission_queue,
     install_acp_tool_titles,
 )
-from octop.infra.agents.memory.backend import memory_backend_from_agent_config
+from octop.infra.agents.memory.backend import (
+    MEMORY_SCOPE_USER_AGENT,
+    memory_backend_from_agent_config,
+    memory_scope_from_cfg,
+    resolve_memory_namespace,
+)
 from octop.infra.agents.memory.slim import MemorySlimCoordinator
 from octop.infra.agents.memory_shared_access import shared_memory_tools
 from octop.infra.agents.providers import HostModelFactory, ProviderStore, sync_providers_to_harness
@@ -436,8 +441,21 @@ def _resolve_memory_backend_kwargs(
     *,
     workspace_dir: Any,
     config: Any,
+    agent_id: str | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
-    return memory_backend_from_agent_config(cfg, octop_config=config, workspace_dir=workspace_dir)
+    kwargs = memory_backend_from_agent_config(
+        cfg, octop_config=config, workspace_dir=workspace_dir
+    )
+    if (
+        agent_id
+        and "memory_namespace" in _HARNESS_AGENT_CONFIG_FIELDS
+        and memory_scope_from_cfg(cfg) == MEMORY_SCOPE_USER_AGENT
+    ):
+        kwargs["memory_namespace"] = resolve_memory_namespace(
+            agent_id=agent_id, cfg=cfg, user_id=user_id
+        )
+    return kwargs
 
 
 async def _fill_missing_subagent_colors(agent: Any, rows: list[dict[str, Any]]) -> None:
@@ -963,12 +981,25 @@ class AgentManager:
     def paths(self) -> PathLayout:
         return self._paths
 
-    def _runtime_memory_namespace(self, agent_id: str) -> str:
+    def _runtime_memory_namespace(
+        self,
+        agent_id: str,
+        *,
+        cfg: dict[str, Any] | None = None,
+        user_id: int | None = None,
+    ) -> str:
         from octop.infra.agents.memory.thread_cleanup import runtime_memory_namespace_for
 
+        if cfg is None:
+            row = self._repos.agent_repo.get(agent_id)
+            cfg = self._agent_config_dict(row) if row is not None else {}
+            if user_id is None and row is not None:
+                user_id = row.user_id
         return runtime_memory_namespace_for(
             agent_id,
             self._repos.agent_repo.list_all(include_disabled=True),
+            cfg=cfg,
+            user_id=user_id,
         )
 
     @property
@@ -1283,7 +1314,12 @@ class AgentManager:
                     octop_config=self._config,
                     workspace_dir=workspace_dir,
                     paths=self._paths,
-                    namespace=self._runtime_memory_namespace(agent_id),
+                    namespace=self._runtime_memory_namespace(
+                        agent_id,
+                        cfg=cfg,
+                        user_id=getattr(row, "user_id", None) if row is not None else None,
+                    ),
+                    user_id=getattr(row, "user_id", None) if row is not None else None,
                 )
                 from octop.infra.agents.workspace.dir import remove_agent_host_dirs  # noqa: PLC0415
 
@@ -1540,7 +1576,12 @@ class AgentManager:
             octop_config=self._config,
             workspace_dir=workspace_dir,
             paths=self._paths,
-            namespace=self._runtime_memory_namespace(agent_id),
+            namespace=self._runtime_memory_namespace(
+                agent_id,
+                cfg=cfg,
+                user_id=getattr(row, "user_id", None) if row is not None else None,
+            ),
+            user_id=getattr(row, "user_id", None) if row is not None else None,
         )
         try:
             from octop.infra.agents.workspace.dir import remove_agent_host_dirs  # noqa: PLC0415
@@ -2071,6 +2112,7 @@ class AgentManager:
             workspace_dir=workspace,
             paths=self._paths,
             reclaim=reclaim,
+            user_id=getattr(row, "user_id", None) if row is not None else None,
         )
 
     def _reclaim_thread_store(self, agent_id: str, thread_id: str, row: Any) -> None:
@@ -2087,6 +2129,7 @@ class AgentManager:
             cfg=self._agent_config_dict(row),
             octop_config=self._config,
             workspace_dir=workspace_for_agent_row(row, paths=self._paths),
+            user_id=getattr(row, "user_id", None),
         )
 
     def schedule_store_reclaim(self, agent_id: str) -> None:
@@ -2189,6 +2232,7 @@ class AgentManager:
                     octop_config=self._config,
                     workspace_dir=workspace_for_agent_row(row, paths=self._paths),
                     paths=self._paths,
+                    user_id=getattr(row, "user_id", None),
                 )
             except Exception:
                 logger.warning("freelist scan failed agent=%s", row.agent_id, exc_info=True)
@@ -2258,6 +2302,7 @@ class AgentManager:
             cfg=agent_config_from_row(row),
             octop_config=self._config,
             workspace_dir=workspace_for_agent_row(row, paths=self._paths),
+            user_id=getattr(row, "user_id", None),
         )
 
     # ------------------------------------------------------------------
@@ -5432,6 +5477,14 @@ class AgentManager:
                 )
                 if key in _HARNESS_AGENT_CONFIG_FIELDS
             }
+        namespace_kwargs: dict[str, Any] = {}
+        if (
+            "memory_namespace" in _HARNESS_AGENT_CONFIG_FIELDS
+            and memory_scope_from_cfg(cfg) == MEMORY_SCOPE_USER_AGENT
+        ):
+            namespace_kwargs["memory_namespace"] = resolve_memory_namespace(
+                agent_id=row.agent_id, cfg=cfg, user_id=row.user_id
+            )
         built = HarnessAgentConfig(
             name=self._runtime_memory_namespace(row.agent_id),
             workspace_dir=harness_workspace,
@@ -5446,6 +5499,7 @@ class AgentManager:
             acp_delegate_enabled=False,
             default_timezone=self._config.default_timezone,
             **memory_settings,
+            **namespace_kwargs,
         )
         if runner_id and "managed_runner" in _HARNESS_AGENT_CONFIG_FIELDS:
             built.managed_runner = runner_id
@@ -5887,7 +5941,13 @@ class AgentManager:
                 reasoning_for_ref=self._providers.get_model_reasoning_capability,
                 global_defaults=self.get_global_memory_defaults(),
             ),
-            **_resolve_memory_backend_kwargs(cfg, workspace_dir=workspace_dir, config=self._config),
+            **_resolve_memory_backend_kwargs(
+                cfg,
+                workspace_dir=workspace_dir,
+                config=self._config,
+                agent_id=row.agent_id,
+                user_id=row.user_id,
+            ),
             **harness_summarization_kwargs(cfg, supported_fields=_HARNESS_AGENT_CONFIG_FIELDS),
         )
         if "tools_disabled" in _HARNESS_AGENT_CONFIG_FIELDS:

@@ -9,6 +9,34 @@ from octop.config import OctopConfig
 from octop.infra.agents.workspace.dir import host_system_dir
 from octop.infra.errors import ErrorCode, OctopError
 
+MEMORY_SCOPE_AGENT = "agent"
+MEMORY_SCOPE_USER_AGENT = "user_agent"
+
+
+def memory_scope_from_cfg(cfg: dict[str, Any] | None) -> str:
+    """Return the configured memory scope; unknown values fall back to ``agent``."""
+    mem = cfg.get("memory") if isinstance(cfg, dict) else None
+    raw = mem.get("scope") if isinstance(mem, dict) else None
+    scope = str(raw).strip().lower() if raw is not None else ""
+    return scope if scope in {MEMORY_SCOPE_AGENT, MEMORY_SCOPE_USER_AGENT} else MEMORY_SCOPE_AGENT
+
+
+def resolve_memory_namespace(
+    *,
+    agent_id: str,
+    cfg: dict[str, Any] | None = None,
+    user_id: int | None = None,
+) -> str:
+    """Namespace used by ``octop-memory`` for one agent instance.
+
+    ``user_agent`` is opt-in and produces ``agent_<aid>_user_<uid>``. It is
+    intended for personal expert instances: every user gets a separate agent
+    row, while legacy/existing agents keep ``agent_<aid>`` and their data.
+    """
+    if memory_scope_from_cfg(cfg) == MEMORY_SCOPE_USER_AGENT and user_id and int(user_id) > 0:
+        return f"agent_{agent_id}_user_{int(user_id)}"
+    return f"agent_{agent_id}"
+
 
 def memory_backend_from_agent_config(
     cfg: dict[str, Any],
@@ -71,9 +99,10 @@ def open_memory_kwargs(
     cfg: dict[str, Any],
     octop_config: OctopConfig,
     workspace_dir: Path,
+    user_id: int | None = None,
 ) -> tuple[str, str, dict[str, Any] | None]:
     """Return ``(namespace, backend_type, backend_config)`` for ``Memory(...)``."""
-    ns = f"agent_{agent_id}"
+    ns = resolve_memory_namespace(agent_id=agent_id, cfg=cfg, user_id=user_id)
     resolved = memory_backend_from_agent_config(
         cfg, octop_config=octop_config, workspace_dir=workspace_dir
     )

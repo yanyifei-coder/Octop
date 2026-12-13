@@ -358,7 +358,10 @@ def delete_agent_offline(agent_id: str, *, home: Path | None = None) -> None:
             namespace=runtime_memory_namespace_for(
                 agent_id,
                 svc.agent_repo.list_all(include_disabled=True),
+                cfg=cfg,
+                user_id=row.user_id,
             ),
+            user_id=row.user_id,
         )
         try:
             from octop.infra.agents.workspace.dir import remove_agent_host_dirs
@@ -702,6 +705,7 @@ def delete_thread_offline(agent_id: str, thread_id: str, *, home: Path | None = 
             octop_config=svc.config,
             workspace_dir=workspace,
             paths=svc.paths,
+            user_id=agent.user_id,
         )
         try:
             svc.trajectory_event_repo.delete_for_thread(thread_id)

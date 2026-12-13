@@ -8,9 +8,10 @@
     Memory(namespace=space.space_id, backend=..., backend_config=space.backend_config)
 
 也就是说 **namespace 必须等于 space_id**。而 Octop 自己开记忆库用的是
-``open_memory_kwargs()``，命名空间固定为 ``agent_<agent_id>``。所以：
+``open_memory_kwargs()``，默认命名空间为 ``agent_<agent_id>``；
+``memory.scope=user_agent`` 时为 ``agent_<agent_id>_user_<uid>``。所以：
 
-    space_id        = open_memory_kwargs(...)[0]          # agent_<agent_id>
+    space_id        = open_memory_kwargs(...)[0]          # 当前专家的 namespace
     backend         = open_memory_kwargs(...)[1]          # sqlite / postgres
     backend_config  = open_memory_kwargs(...)[2]          # {"db_path": ...} 或 {"dsn": ...}
 
@@ -84,6 +85,7 @@ def default_space_for(
     cfg: dict[str, Any],
     octop_config: Any,
     workspace_dir: Path,
+    user_id: int | None = None,
 ) -> DefaultSpace:
     """推导某个专家的默认空间（与 Octop 自己开库的口径完全一致）。"""
     space_id, backend, backend_config = open_memory_kwargs(
@@ -91,6 +93,7 @@ def default_space_for(
         cfg=cfg,
         octop_config=octop_config,
         workspace_dir=workspace_dir,
+        user_id=user_id,
     )
     db_path = (backend_config or {}).get("db_path") if backend == "sqlite" else None
     if backend != "sqlite":

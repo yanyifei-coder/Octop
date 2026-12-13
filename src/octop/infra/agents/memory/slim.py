@@ -54,16 +54,34 @@ class MemorySlimCoordinator:
         memory = self._agent_manager.get_agent(agent_id)._memory_runtime.memory
         assert memory is not None  # Validated by _memory_kind without yielding.
         if kind == "postgres":
-            from octop.infra.agents.memory.thread_cleanup import memory_namespace
+            from octop.infra.agents.memory.backend import resolve_memory_namespace
+            from octop.infra.agents.memory.thread_cleanup import (
+                agent_config_from_row,
+                memory_namespace,
+            )
 
             namespace = memory.backend._ns
-            if namespace != memory_namespace(agent_id):
+            row = self._agent_manager._repos.agent_repo.get(agent_id)
+            cfg = agent_config_from_row(row) if row is not None else {}
+            expected = resolve_memory_namespace(
+                agent_id=agent_id, cfg=cfg, user_id=getattr(row, "user_id", None)
+            )
+            if namespace != expected:
                 raise ValueError(tr("memory_storage.namespace_mismatch", locale))
             # Agent IDs differing only by case/punctuation can normalize to the
             # same memory namespace. Refuse rather than touching shared data.
+            normalized = memory_namespace(
+                agent_id, cfg=cfg, user_id=getattr(row, "user_id", None)
+            )
             if any(
-                row.agent_id != agent_id and memory_namespace(row.agent_id) == namespace
-                for row in self._agent_manager._repos.agent_repo.list_all(include_disabled=True)
+                other.agent_id != agent_id
+                and memory_namespace(
+                    other.agent_id,
+                    cfg=agent_config_from_row(other),
+                    user_id=getattr(other, "user_id", None),
+                )
+                == normalized
+                for other in self._agent_manager._repos.agent_repo.list_all(include_disabled=True)
             ):
                 return memory, "shared_namespace"
             return memory, None
