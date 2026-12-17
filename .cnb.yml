@@ -11,13 +11,66 @@ $:
         - name: 安装后端依赖
           script:
             - apt-get update -qq && apt-get install -y -qq gcc linux-libc-dev > /dev/null
-            - cd /workspace/Octop && uv sync --no-dev
+            - cd "${CNB_BUILD_WORKSPACE:-/workspace}" && uv sync --no-dev
         - name: 构建 Web 控制台
           script:
-            - cd /workspace/Octop/dashboard && npm ci --silent && NODE_ENV=production NODE_OPTIONS="--max-old-space-size=4096" npm run build
+            - cd "${CNB_BUILD_WORKSPACE:-/workspace}"/dashboard && npm ci --silent && NODE_ENV=production NODE_OPTIONS="--max-old-space-size=4096" npm run build
             - ls src/octop/dashboard/index.html
         - name: 启动 Octop 服务
           script:
-            - cd /workspace/Octop && (nohup uv run octop run --host 0.0.0.0 --port 8686 > /workspace/octop.log 2>&1 &)
+            - cd "${CNB_BUILD_WORKSPACE:-/workspace}" && (nohup uv run octop run --host 0.0.0.0 --port 8686 > /workspace/octop.log 2>&1 &)
             - sleep 10
             - curl -s -o /dev/null -w "Octop HTTP %{http_code}\n" http://127.0.0.1:8686/api/setup/status
+
+# =============================================================================
+# 完整版 Octop 镜像 + PostgreSQL(pgvector) 镜像，均推送到 CNB Docker 制品库
+# 触发：推送 v* 标签（如 v1.0.3b12），CNB_BRANCH 即标签名
+# 产物1（非同名制品）：${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:<tag> / :latest
+# 产物2（非同名制品）：${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/octop-postgres:<tag> / :latest
+# 完整版：Dockerfile 默认 OCTOP_IMAGE_VARIANT=full（桌面/系统浏览器/本地向量/OCR）
+# 服务器侧两个镜像都从 CNB 制品库拉取，无需 Docker Hub / GHCR。
+# 参考：https://docs.cnb.cool/zh/artifact/docker.md
+# =============================================================================
+"v*":
+  tag_push:
+    - runner:
+        tags: cnb:arch:amd64
+        cpus: 8
+      services:
+        - docker
+      env:
+        DOCKER_BUILDKIT: "1"
+      stages:
+        - name: 构建完整版镜像
+          script: |
+            cd "${CNB_BUILD_WORKSPACE:-/workspace}"
+            IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_BRANCH}"
+            LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+            docker build \
+              -f deploy/docker/Dockerfile \
+              --build-arg OCTOP_IMAGE_VARIANT=full \
+              --build-arg NODE_MAX_OLD_SPACE_SIZE=4096 \
+              --build-arg PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple \
+              --build-arg PIP_TRUSTED_HOST=mirrors.cloud.tencent.com \
+              --build-arg NPM_REGISTRY=https://mirrors.cloud.tencent.com/npm/ \
+              -t "$IMAGE" -t "$LATEST" .
+        - name: 构建 PostgreSQL(pgvector) 镜像
+          script: |
+            cd "${CNB_BUILD_WORKSPACE:-/workspace}"
+            PG_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/octop-postgres:${CNB_BRANCH}"
+            PG_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/octop-postgres:latest"
+            docker build \
+              -f deploy/docker/postgres/Dockerfile \
+              -t "$PG_IMAGE" -t "$PG_LATEST" \
+              deploy/docker/postgres
+        - name: 推送全部镜像到 CNB 制品库
+          script: |
+            IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_BRANCH}"
+            LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+            PG_IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/octop-postgres:${CNB_BRANCH}"
+            PG_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/octop-postgres:latest"
+            docker push "$IMAGE"
+            docker push "$LATEST"
+            docker push "$PG_IMAGE"
+            docker push "$PG_LATEST"
+            echo "已发布：$IMAGE 和 $PG_IMAGE （并各更新 :latest）"

@@ -1,0 +1,90 @@
+# =============================================================================
+# Octop — Docker Compose (China image mirror + PostgreSQL)
+#
+# 不本地构建，Octop 镜像走 NJU GHCR 镜像站；自带 PostgreSQL(+pgvector)。
+# 由 docker-compose.cn.yml 与 docker-compose.postgres.yml 合并而来，
+# 两个服务在同一个 compose 网络，Octop 用服务名 `postgres` 连库。
+#
+# From the repository root:
+#   docker compose -f deploy/docker/docker-compose.cn.postgres.yml up -d
+#   docker compose -f deploy/docker/docker-compose.cn.postgres.yml down
+#
+# 镜像标签：默认 :latest 是精简版（无本地向量/OCR）。需要知识库本地向量或
+#   OCR 时设 OCTOP_IMAGE_TAG，例如 OCTOP_IMAGE_TAG=1.0.3b12-full，
+#   前提是 ghcr.nju.edu.cn 已同步该 -full 标签；否则改用本地构建。
+#
+# 数据库账号：OCTOP_PG_USER / OCTOP_PG_PASSWORD / OCTOP_PG_DB 同时供
+#   PostgreSQL 容器建库和 Octop 连接使用，改一处即可两边生效。
+#   注意：若 deploy/docker/.env 里设了 OCTOP_DATABASE_URL，它会覆盖下面的
+#   零散字段，请确保该 DSN 指向 `postgres:5432` 而不是 127.0.0.1。
+#
+# deploy/docker/.env 只参与 Compose 插值；变量必须列在 environment 才会
+# 进入容器。也可把同名键写入挂载数据目录下的 ~/.octop/env。
+# =============================================================================
+
+services:
+  octop:
+    image: ghcr.nju.edu.cn/tencentcloud/octop:${OCTOP_IMAGE_TAG:-latest}
+    container_name: octop
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    # Xvnc needs more than Docker's default 64MB /dev/shm after the user enables the desktop.
+    shm_size: "1gb"
+    ports:
+      - "${OCTOP_PORT:-8088}:${OCTOP_PORT:-8088}"
+    volumes:
+      # 用 ${HOME}，HOME 未设置时回退 /root。不要写字面 ~。
+      - ${OCTOP_DATA:-${HOME:-/root}/.octop}:/data/.octop
+    environment:
+      - HOME=/data
+      - OCTOP_BIND_HOST=0.0.0.0
+      - OCTOP_PORT=${OCTOP_PORT:-8088}
+      - OCTOP_LOG_LEVEL=${OCTOP_LOG_LEVEL:-info}
+      - OCTOP_DEFAULT_PASSWORD=${OCTOP_DEFAULT_PASSWORD:-}
+      - OCTOP_ADMIN_USERNAME=${OCTOP_ADMIN_USERNAME:-admin}
+      - OCTOP_ADMIN_DISPLAY_NAME=${OCTOP_ADMIN_DISPLAY_NAME:-Admin}
+      # 数据库连接：固定走本 compose 的 postgres 服务
+      - OCTOP_DATABASE_DRIVER=postgresql
+      - OCTOP_DATABASE_HOST=postgres
+      - OCTOP_DATABASE_PORT=5432
+      - OCTOP_DATABASE_NAME=${OCTOP_PG_DB:-octop}
+      - OCTOP_DATABASE_USER=${OCTOP_PG_USER:-octop}
+      - OCTOP_DATABASE_PASSWORD=${OCTOP_PG_PASSWORD:-octop}
+      - OCTOP_DATABASE_URL=${OCTOP_DATABASE_URL:-}
+      - OCTOP_DATABASE_SQLITE_PATH=${OCTOP_DATABASE_SQLITE_PATH:-}
+      - OCTOP_SSRF_ALLOWLIST=${OCTOP_SSRF_ALLOWLIST:-}
+      - OCTOP_SSRF_ALLOW_HTTP=${OCTOP_SSRF_ALLOW_HTTP:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
+      - LANGFUSE_TRACING_ENABLED=${LANGFUSE_TRACING_ENABLED:-true}
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
+      - LANGFUSE_BASE_URL=${LANGFUSE_BASE_URL:-}
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: octop-postgres
+    restart: unless-stopped
+    ports:
+      - "${OCTOP_PG_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${OCTOP_PG_USER:-octop}
+      POSTGRES_PASSWORD: ${OCTOP_PG_PASSWORD:-octop}
+      POSTGRES_DB: ${OCTOP_PG_DB:-octop}
+    volumes:
+      - octop_pgdata:/var/lib/postgresql/data
+      - ./postgres/init-vector.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  octop_pgdata:
