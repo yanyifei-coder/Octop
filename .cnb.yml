@@ -15,7 +15,7 @@ $:
         - name: 构建 Web 控制台
           script:
             - cd "${CNB_BUILD_WORKSPACE:-/workspace}"/dashboard && npm ci --silent && NODE_ENV=production NODE_OPTIONS="--max-old-space-size=4096" npm run build
-            - ls src/octop/dashboard/index.html
+            - ls "${CNB_BUILD_WORKSPACE:-/workspace}/src/octop/dashboard/index.html"
         - name: 启动 Octop 服务
           script:
             - cd "${CNB_BUILD_WORKSPACE:-/workspace}" && (nohup uv run octop run --host 0.0.0.0 --port 8686 > /workspace/octop.log 2>&1 &)
