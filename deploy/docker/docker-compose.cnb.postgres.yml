@@ -1,8 +1,9 @@
 # =============================================================================
 # Octop — Docker Compose (CNB 制品库镜像 + PostgreSQL)
 #
-# Octop 镜像与 PostgreSQL(+pgvector) 镜像都从 CNB Docker 制品库拉取，
-# 全部由 .cnb.yml 的 v* tag_push 构建推送，服务器无需访问 Docker Hub / GHCR。
+# Octop 镜像由 .cnb.yml 的 main push（含 corp-mcp-oauth 扩展与主题上传修复）或
+# v* tag_push 构建推送；PostgreSQL(+pgvector) 镜像同样来自 CNB 制品库，
+# 服务器无需访问 Docker Hub / GHCR。
 # 两个服务在同一 compose 网络，Octop 用服务名 `postgres` 连库。
 #
 # 前置：服务器先登录 CNB 制品库（私有库必须，令牌在 CNB 个人设置→访问令牌创建）：
@@ -13,9 +14,9 @@
 #   docker compose -f deploy/docker/docker-compose.cnb.postgres.yml up -d
 #   docker compose -f deploy/docker/docker-compose.cnb.postgres.yml down
 #
-# 镜像标签：默认 latest（流水线每次推 tag 会一并更新）。要固定版本可设
-#   OCTOP_IMAGE_TAG=v1.0.3b12，与推送的 tag 一致。制品库完整版由
-#   .cnb.yml 构建时的 OCTOP_IMAGE_VARIANT=full 保证（桌面/OCR/本地向量）。
+# 镜像标签：默认 latest（main push 会同步更新 :latest / :corp-latest / :corp-<sha>）。
+# 要固定 Octop 版本可设 OCTOP_IMAGE_TAG=corp-latest（PostgreSQL 独立使用 OCTOP_PG_IMAGE_TAG，
+# 默认 latest）。制品库完整版由 .cnb.yml 构建时的 OCTOP_IMAGE_VARIANT=full 保证（桌面/OCR/本地向量）。
 #
 # 数据库账号：OCTOP_PG_USER / OCTOP_PG_PASSWORD / OCTOP_PG_DB 同时供
 #   PostgreSQL 容器建库和 Octop 连接使用，改一处即可两边生效。
@@ -72,7 +73,7 @@ services:
       - LANGFUSE_BASE_URL=${LANGFUSE_BASE_URL:-}
 
   postgres:
-    image: ${CNB_DOCKER_REGISTRY:-docker.cnb.cool}/${CNB_REPO_SLUG_LOWERCASE:-yyf_test/octop}/octop-postgres:${OCTOP_IMAGE_TAG:-latest}
+    image: ${CNB_DOCKER_REGISTRY:-docker.cnb.cool}/${CNB_REPO_SLUG_LOWERCASE:-yyf_test/octop}/octop-postgres:${OCTOP_PG_IMAGE_TAG:-latest}
     container_name: octop-postgres
     restart: unless-stopped
     ports:

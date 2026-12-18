@@ -41,8 +41,11 @@ services:
     volumes:
       # 用 ${HOME}，HOME 未设置时回退 /root。不要写字面 ~。
       - ${OCTOP_DATA:-${HOME:-/root}/.octop}:/data/.octop
+      # 只读挂载企业 OAuth MCP 服务端扩展（配合 PYTHONPATH 自动被 octop.extensions 发现）
+      - ../corp/ext:/opt/corp-ext:ro
     environment:
       - HOME=/data
+      - PYTHONPATH=/opt/corp-ext
       - OCTOP_BIND_HOST=0.0.0.0
       - OCTOP_PORT=${OCTOP_PORT:-8088}
       - OCTOP_LOG_LEVEL=${OCTOP_LOG_LEVEL:-info}

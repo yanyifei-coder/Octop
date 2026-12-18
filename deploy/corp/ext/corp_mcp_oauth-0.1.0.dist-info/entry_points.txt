@@ -1,0 +1,2 @@
+[octop.extensions]
+corp_mcp_oauth = corp_mcp_oauth.extension:extension

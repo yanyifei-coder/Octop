@@ -1,0 +1,5 @@
+Metadata-Version: 2.5
+Name: corp-mcp-oauth
+Version: 0.1.0
+Summary: Octop server extension: admin configures OAuth MCP templates once, employees authorize with their own accounts.
+Requires-Python: >=3.12
