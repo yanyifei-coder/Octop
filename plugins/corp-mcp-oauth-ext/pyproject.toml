@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "corp-mcp-oauth"
+version = "0.1.0"
+description = "Octop server extension: admin configures OAuth MCP templates once, employees authorize with their own accounts."
+requires-python = ">=3.12"
+dependencies = []
+
+[project.entry-points."octop.extensions"]
+corp_mcp_oauth = "corp_mcp_oauth.extension:extension"
+
+[tool.hatch.build.targets.wheel]
+packages = ["corp_mcp_oauth"]
