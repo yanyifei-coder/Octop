@@ -76,30 +76,49 @@ $:
             echo "已发布：$IMAGE 和 $PG_IMAGE （并各更新 :latest）"
 
 # =============================================================================
-# 企业版镜像：官方镜像 + corp-mcp-oauth 服务端扩展（deploy/corp/Dockerfile）
+# 企业版镜像（源码构建）：从本仓库源码构建完整版 Octop + 叠加 corp-mcp-oauth 扩展
 # 触发：推送到 main
-# 产物：${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:corp-latest / :corp-<短 commit>
+# 产物：${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest / :corp-latest / :corp-<短 commit>
 # =============================================================================
 main:
   push:
     - name: build-octop-corp-image
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 8
       services:
         - docker
       env:
-        OCTOP_BASE_IMAGE: ghcr.io/tencentcloud/octop:latest
+        DOCKER_BUILDKIT: "1"
       stages:
         - name: docker login
           script: docker login -u ${CNB_TOKEN_USER_NAME} -p "${CNB_TOKEN}" ${CNB_DOCKER_REGISTRY}
-        - name: 构建企业版镜像
+        - name: 从源码构建基础镜像
+          script: |
+            cd "${CNB_BUILD_WORKSPACE:-/workspace}"
+            docker build \
+              -f deploy/docker/Dockerfile \
+              --build-arg OCTOP_IMAGE_VARIANT=full \
+              --build-arg NODE_MAX_OLD_SPACE_SIZE=4096 \
+              --build-arg PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple \
+              --build-arg PIP_TRUSTED_HOST=mirrors.cloud.tencent.com \
+              --build-arg NPM_REGISTRY=https://mirrors.cloud.tencent.com/npm/ \
+              -t octop-base:local .
+        - name: 叠加企业扩展并校验
           script: |
             cd "${CNB_BUILD_WORKSPACE:-/workspace}"
             IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
-            docker build -f deploy/corp/Dockerfile \
-              --build-arg OCTOP_BASE_IMAGE=${OCTOP_BASE_IMAGE} \
+            docker build \
+              --pull=false \
+              -f deploy/corp/Dockerfile \
+              --build-arg OCTOP_BASE_IMAGE=octop-base:local \
+              -t "$IMAGE:latest" \
               -t "$IMAGE:corp-latest" \
               -t "$IMAGE:corp-${CNB_COMMIT_SHORT}" .
         - name: 推送企业版镜像
           script: |
             IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
+            docker push "$IMAGE:latest"
             docker push "$IMAGE:corp-latest"
             docker push "$IMAGE:corp-${CNB_COMMIT_SHORT}"
+            echo "已发布：$IMAGE:latest / :corp-latest / :corp-${CNB_COMMIT_SHORT}"
