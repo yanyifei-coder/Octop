@@ -86,7 +86,7 @@ main:
       services:
         - docker
       env:
-        OCTOP_BASE_IMAGE: ghcr.nju.edu.cn/tencentcloud/octop:latest
+        OCTOP_BASE_IMAGE: ghcr.io/tencentcloud/octop:latest
       stages:
         - name: docker login
           script: docker login -u ${CNB_TOKEN_USER_NAME} -p "${CNB_TOKEN}" ${CNB_DOCKER_REGISTRY}
