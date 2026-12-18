@@ -1,0 +1,9 @@
+id: corp-mcp-oauth-installer
+version: 0.1.0
+name: 企业 OAuth MCP 授权扩展安装器
+description: 安装时把 corp-mcp-oauth 服务端扩展装进 Octop 运行环境；装完需重启 Octop 才生效。本插件本身不注册任何工具。
+icon: "🔐"
+kind: tool
+entry: main.py
+requires:
+  - "corp-mcp-oauth @ git+https://github.com/yanyifei-coder/Octop.git@feature/user-agent-memory-scope#subdirectory=plugins/corp-mcp-oauth-ext"

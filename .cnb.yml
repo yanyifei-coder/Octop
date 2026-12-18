@@ -74,3 +74,32 @@ $:
             docker push "$PG_IMAGE"
             docker push "$PG_LATEST"
             echo "已发布：$IMAGE 和 $PG_IMAGE （并各更新 :latest）"
+
+# =============================================================================
+# 企业版镜像：官方镜像 + corp-mcp-oauth 服务端扩展（deploy/corp/Dockerfile）
+# 触发：推送到 main
+# 产物：${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:corp-latest / :corp-<短 commit>
+# =============================================================================
+main:
+  push:
+    - name: build-octop-corp-image
+      services:
+        - docker
+      env:
+        OCTOP_BASE_IMAGE: ghcr.nju.edu.cn/tencentcloud/octop:latest
+      stages:
+        - name: docker login
+          script: docker login -u ${CNB_TOKEN_USER_NAME} -p "${CNB_TOKEN}" ${CNB_DOCKER_REGISTRY}
+        - name: 构建企业版镜像
+          script: |
+            cd "${CNB_BUILD_WORKSPACE:-/workspace}"
+            IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
+            docker build -f deploy/corp/Dockerfile \
+              --build-arg OCTOP_BASE_IMAGE=${OCTOP_BASE_IMAGE} \
+              -t "$IMAGE:corp-latest" \
+              -t "$IMAGE:corp-${CNB_COMMIT_SHORT}" .
+        - name: 推送企业版镜像
+          script: |
+            IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
+            docker push "$IMAGE:corp-latest"
+            docker push "$IMAGE:corp-${CNB_COMMIT_SHORT}"
