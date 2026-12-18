@@ -1,0 +1,10 @@
+{
+  "id": "corp-official",
+  "name": "企业官方增强版",
+  "version": "1.0.0",
+  "entry": "dist",
+  "author": "Corp IT",
+  "description": "基于 Octop 官方完整控制台，在侧边栏显著位置内置「企业服务授权」入口（支持管理员统一配置 OAuth MCP 模板、员工本人账号一键授权）。",
+  "min_octop_version": "0.1.0",
+  "preview": "preview.svg"
+}
