@@ -10,7 +10,7 @@
 
 services:
   gateway:
-    image: nginx:1.27-alpine
+    image: ${CNB_DOCKER_REGISTRY:-docker.cnb.cool}/${CNB_REPO_SLUG_LOWERCASE:-yyf_test/octop}/nginx:${OCTOP_GATEWAY_IMAGE_TAG:-1.27-alpine}
     container_name: octop-gateway
     restart: unless-stopped
     ports:
@@ -47,7 +47,7 @@ services:
       - DINGTALK_CLIENT_SECRET=${DINGTALK_CLIENT_SECRET:-}
 
   octop:
-    image: ${OCTOP_IMAGE:-ghcr.nju.edu.cn/tencentcloud/octop:latest}
+    image: ${OCTOP_IMAGE:-${CNB_DOCKER_REGISTRY:-docker.cnb.cool}/${CNB_REPO_SLUG_LOWERCASE:-yyf_test/octop}:latest}
     container_name: octop
     restart: unless-stopped
     depends_on:
