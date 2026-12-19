@@ -122,3 +122,31 @@ main:
             docker push "$IMAGE:corp-latest"
             docker push "$IMAGE:corp-${CNB_COMMIT_SHORT}"
             echo "已发布：$IMAGE:latest / :corp-latest / :corp-${CNB_COMMIT_SHORT}"
+
+# =============================================================================
+# 独立企业扩展容器（corp-portal BFF）镜像构建
+# 触发：推送到 feature/corp-portal-standalone 分支
+# 产物：${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/corp-portal:latest / :<短 commit>
+# =============================================================================
+"feature/corp-portal-standalone":
+  push:
+    - name: build-corp-portal-image
+      services:
+        - docker
+      stages:
+        - name: docker login
+          script: docker login -u ${CNB_TOKEN_USER_NAME} -p "${CNB_TOKEN}" ${CNB_DOCKER_REGISTRY}
+        - name: 构建 corp-portal 镜像
+          script: |
+            cd "${CNB_BUILD_WORKSPACE:-/workspace}"
+            IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/corp-portal"
+            docker build -f services/corp-portal/Dockerfile \
+              -t "$IMAGE:latest" \
+              -t "$IMAGE:${CNB_COMMIT_SHORT}" \
+              services/corp-portal
+        - name: 推送 corp-portal 镜像
+          script: |
+            IMAGE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/corp-portal"
+            docker push "$IMAGE:latest"
+            docker push "$IMAGE:${CNB_COMMIT_SHORT}"
+            echo "已发布：$IMAGE:latest / :${CNB_COMMIT_SHORT}"

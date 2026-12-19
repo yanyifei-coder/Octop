@@ -1,0 +1,93 @@
+# =============================================================================
+# Octop 企业版 — 独立容器编排（Nginx + corp-portal + Octop + PostgreSQL）
+#
+# 仓库根目录执行：
+#   docker compose -f deploy/corp/docker-compose.standalone.yml up -d --build
+#
+# 架构说明见 docs/corp-ext-standalone-plan.md。
+# 生产环境建议在最外层网关终止 HTTPS，或将 nginx.conf 改为 443 ssl 挂载证书。
+# =============================================================================
+
+services:
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: octop-gateway
+    restart: unless-stopped
+    ports:
+      - "${OCTOP_GATEWAY_PORT:-8088}:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      octop:
+        condition: service_started
+      corp-portal:
+        condition: service_healthy
+
+  corp-portal:
+    build:
+      context: ../../services/corp-portal
+      dockerfile: Dockerfile
+    image: ${CNB_DOCKER_REGISTRY:-docker.cnb.cool}/${CNB_REPO_SLUG_LOWERCASE:-yyf_test/octop}/corp-portal:${CORP_PORTAL_IMAGE_TAG:-latest}
+    container_name: octop-corp-portal
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      octop:
+        condition: service_started
+    environment:
+      - PORT=8090
+      - OCTOP_INTERNAL_URL=http://octop:8088
+      - DATABASE_URL=postgresql://${OCTOP_PG_USER:-octop}:${OCTOP_PG_PASSWORD:-octop}@postgres:5432/${OCTOP_PG_DB:-octop}
+      - CORP_SECRET_KEY=${CORP_SECRET_KEY:-change-me-to-a-strong-corp-secret}
+
+  octop:
+    image: ${OCTOP_IMAGE:-ghcr.nju.edu.cn/tencentcloud/octop:latest}
+    container_name: octop
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    shm_size: "1gb"
+    volumes:
+      - ${OCTOP_DATA:-${HOME:-/root}/.octop}:/data/.octop
+    environment:
+      - HOME=/data
+      - OCTOP_BIND_HOST=0.0.0.0
+      - OCTOP_PORT=8088
+      - OCTOP_LOG_LEVEL=${OCTOP_LOG_LEVEL:-info}
+      - OCTOP_DEFAULT_PASSWORD=${OCTOP_DEFAULT_PASSWORD:-}
+      - OCTOP_ADMIN_USERNAME=${OCTOP_ADMIN_USERNAME:-admin}
+      - OCTOP_DATABASE_DRIVER=postgresql
+      - OCTOP_DATABASE_HOST=postgres
+      - OCTOP_DATABASE_PORT=5432
+      - OCTOP_DATABASE_NAME=${OCTOP_PG_DB:-octop}
+      - OCTOP_DATABASE_USER=${OCTOP_PG_USER:-octop}
+      - OCTOP_DATABASE_PASSWORD=${OCTOP_PG_PASSWORD:-octop}
+      - OCTOP_SSRF_ALLOWLIST=${OCTOP_SSRF_ALLOWLIST:-}
+      - OCTOP_SSRF_ALLOW_HTTP=${OCTOP_SSRF_ALLOW_HTTP:-}
+
+  postgres:
+    image: ${CNB_DOCKER_REGISTRY:-docker.cnb.cool}/${CNB_REPO_SLUG_LOWERCASE:-yyf_test/octop}/octop-postgres:${OCTOP_PG_IMAGE_TAG:-latest}
+    container_name: octop-postgres
+    restart: unless-stopped
+    ports:
+      - "${OCTOP_PG_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${OCTOP_PG_USER:-octop}
+      POSTGRES_PASSWORD: ${OCTOP_PG_PASSWORD:-octop}
+      POSTGRES_DB: ${OCTOP_PG_DB:-octop}
+    volumes:
+      - octop_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  octop_pgdata:
