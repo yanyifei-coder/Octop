@@ -312,3 +312,11 @@ volumes:
 | **部署体量** | 极轻（单 `-lite` 镜像 + PG + 沙箱），纯浏览器访问，零额外外部服务 | 较重（需源码构建 3 镜像 + 自建 Go IM 服务 + 分发桌面客户端） |
 | **升级维护成本** | 极低（换基础镜像即可升级底座，企业代码全在薄层包内） | 长期背负整仓合并与自定义协议升级负担 |
 | **隔离方式** | 员工独立专家实例 + PG 原生记忆 + 命名沙箱，零额外同步复杂度 | 需维护独立分片、停止证明与多库同步 |
+
+---
+
+## 附录：独立容器 BFF 与钉钉免二次授权 MCP 方案
+
+除进程内扩展（`plugins/corp-mcp-oauth-ext` + `deploy/corp/ext` 只读挂载 / CNB 源码构建镜像）外，本项目还提供了**完全零侵入 Octop 镜像的独立容器方案（`services/corp-portal/` + Nginx 网关）**，并已验证支持 **钉钉 → OIDC 桥接 + 登录时静默用钉钉 Token 换取 MCP Token**（员工只扫一次钉钉，无需二次点击 MCP 授权）。
+
+详见独立文档：[`docs/corp-ext-standalone-plan.md`](./corp-ext-standalone-plan.md)。

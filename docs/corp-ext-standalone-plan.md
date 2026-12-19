@@ -185,3 +185,62 @@ services:
 2. **本地联调**：用 `corp-portal` 连本机 Octop（`http://127.0.0.1:8088`）和 Docker PG → 验证：管理员配模板、普通员工一键跳转 `test-oauth-mcp` 完成授权、对话调用 `whoami` 返回员工本人身份。
 3. **补齐容器与 Nginx 编排**（`deploy/corp/docker-compose.standalone.yml` + `nginx.conf`）→ 验证：`docker compose config` 校验通过，容器健康检查全绿。
 4. **接入 CNB CI**：在 `.cnb.yml` 新增 `corp-portal` 镜像构建（`docker.cnb.cool/yyf_test/octop/corp-portal:latest`），与 Octop 镜像独立发布。
+
+---
+
+## 8. 钉钉单点登录免二次授权 MCP 方案（方案 1，已落地验证）
+
+针对企业 MCP 采用 **「钉钉 Token 换取 MCP 自有 Token」** 的认证模式，`corp-portal` 内置了 **钉钉 → 标准 OIDC 桥接层（`corp_portal/oidc_bridge.py`）**，实现 **员工只扫一次钉钉码登录 Octop，无需二次点击授权即可直接以本人身份调用企业 MCP**，且对 Octop 核心与企业 MCP 网关均保持 **0 改动**。
+
+### 8.1 交互流程
+
+```mermaid
+sequenceDiagram
+    participant U as 员工浏览器
+    participant OC as Octop 原版
+    participant CP as corp-portal (OIDC 桥接)
+    participant DT as 钉钉 OAuth 2.0
+    participant MCP as 企业 MCP 网关
+
+    U->>OC: 点击「使用 钉钉 继续」（Octop 原生 OIDC）
+    OC->>CP: GET /api/corp/oidc/authorize (PKCE + nonce)
+    CP->>DT: 跳转钉钉扫码登录
+    DT-->>CP: GET /api/corp/oidc/dingtalk/callback?authCode=...
+    CP->>DT: 换取 dingtalk_access_token + unionId / nick
+    CP->>MCP: POST dingtalk_exchange_url (传 dingtalk_access_token)
+    MCP-->>CP: 返回员工专属 mcp_access_token
+    CP->>CP: Fernet 加密暂存至 corp_pending_mcp_tokens
+    CP-->>OC: 302 /api/auth/oidc/callback?code=...
+    OC->>CP: POST /api/corp/oidc/token (校验 PKCE，签发 RS256 id_token)
+    OC-->>U: 登录成功进入控制台
+    U->>CP: GET /api/corp/mcp-templates/my（侧边栏自动触发）
+    CP->>CP: 查 PG user_sso_identities 映射 unionId → 取出 mcp_token
+    CP->>OC: PUT /api/connectors/custom-mcp (写入私有 Bearer Header)
+    CP-->>U: 返回 authorized=true（0 次点击授权）
+```
+
+### 8.2 生产配置步骤
+
+1. **钉钉开放平台**（应用能力 → 登录与分享 → 重定向 URL）：
+   - 登记 `https://<企业域名>/api/corp/oidc/dingtalk/callback`（本地联调为 `http://127.0.0.1:8080/api/corp/oidc/dingtalk/callback`）。
+2. **`corp-portal` 环境变量**（见 `deploy/corp/docker-compose.standalone.yml`）：
+   - `CORP_PUBLIC_BASE_URL`：`https://<企业域名>`
+   - `CORP_OIDC_CLIENT_ID` / `CORP_OIDC_CLIENT_SECRET`：供 Octop OIDC 使用的客户端凭证
+   - `DINGTALK_CLIENT_ID` / `DINGTALK_CLIENT_SECRET`：钉钉应用 AppKey / AppSecret
+3. **Octop 管理员后台**（用户管理 → 单点登录 → OpenID Connect）：
+   - 签发者 URL：`https://<企业域名>/api/corp/oidc`
+   - 客户端 ID / 密钥：与 `CORP_OIDC_CLIENT_ID` / `CORP_OIDC_CLIENT_SECRET` 一致
+   - 授权范围：`openid profile email`
+   - 保存 → 测试连接 → 启用。
+4. **企业服务授权中心**（`/api/corp/mcp-auth`）：
+   - 在 MCP 模板里填写 **钉钉 Token 换票接口（`dingtalk_exchange_url`）**（如 `http://mcp-gateway/oauth/exchange-dingtalk`）。
+
+### 8.3 与备选方案（原生钉钉 SSO + `unionId` 内部换票）对比
+
+| 对比维度 | 方案 1：钉钉 → OIDC 桥接（采用） | 方案 2：原生钉钉 SSO + `unionId` 内部换票 |
+|---|---|---|
+| **Octop 核心改动** | 0 改动 | 0 改动 |
+| **企业 MCP 网关改动** | **0 改动**（复用现有钉钉 Token 换票接口） | 需新增内网高权限 `unionId` 换票接口 |
+| **Token 过期续期** | 过期后员工重新点一次钉钉登录自动刷新 | 支持后台定时静默续期 |
+| **多 MCP 接入成本** | 配 `dingtalk_exchange_url` 即生效 | 每个 MCP 均需单独改造支持 `unionId` 换票 |
+| **安全边界** | 凭钉钉真实用户 Token 换票，最小权限 | 需严格管控内网代换任意用户 Token 的密钥 |
