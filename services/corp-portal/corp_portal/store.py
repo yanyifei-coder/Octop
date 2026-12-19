@@ -389,13 +389,13 @@ class TemplateStore:
             conn.commit()
 
     def lookup_oidc_subjects_for_user(self, user_id: int) -> list[str]:
-        """Best-effort read of Octop's shared ``sso_identities`` table for OIDC subjects."""
+        """Best-effort read of Octop's shared ``user_sso_identities`` table for OIDC subjects."""
         ph = self._ph()
         try:
             with self._connect() as conn:
                 cur = conn.cursor()
                 cur.execute(
-                    f"SELECT subject FROM sso_identities WHERE user_id = {ph}",
+                    f"SELECT subject FROM user_sso_identities WHERE user_id = {ph}",
                     (user_id,),
                 )
                 return [str(r[0]) for r in cur.fetchall() if r and r[0]]
