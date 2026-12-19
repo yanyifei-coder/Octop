@@ -83,6 +83,17 @@ $:
 main:
   push:
     - name: build-octop-corp-image
+      ifModify:
+        - src/**
+        - dashboard/**
+        - plugins/corp-mcp-oauth-ext/**
+        - deploy/docker/Dockerfile
+        - deploy/docker/docker-entrypoint.sh
+        - deploy/docker/bake-desktop.sh
+        - deploy/corp/Dockerfile
+        - pyproject.toml
+        - uv.lock
+        - .env.example
       runner:
         tags: cnb:arch:amd64
         cpus: 8
@@ -123,6 +134,10 @@ main:
             docker push "$IMAGE:corp-${CNB_COMMIT_SHORT}"
             echo "已发布：$IMAGE:latest / :corp-latest / :corp-${CNB_COMMIT_SHORT}"
     - name: build-corp-portal-image
+      ifModify:
+        - services/corp-portal/Dockerfile
+        - services/corp-portal/pyproject.toml
+        - services/corp-portal/corp_portal/**
       services:
         - docker
       stages:

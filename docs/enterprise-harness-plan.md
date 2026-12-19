@@ -315,8 +315,209 @@ volumes:
 
 ---
 
-## 附录：独立容器 BFF 与钉钉免二次授权 MCP 方案
+## 8. 独立容器 BFF 方案（`corp-portal`）与钉钉一次登录免授权 MCP
 
-除进程内扩展（`plugins/corp-mcp-oauth-ext` + `deploy/corp/ext` 只读挂载 / CNB 源码构建镜像）外，本项目还提供了**完全零侵入 Octop 镜像的独立容器方案（`services/corp-portal/` + Nginx 网关）**，并已验证支持 **钉钉 → OIDC 桥接 + 登录时静默用钉钉 Token 换取 MCP Token**（员工只扫一次钉钉，无需二次点击 MCP 授权）。
+> 本章整合自已落地的独立容器部署方案与钉钉 OIDC 桥接验证结果。该方案与进程内扩展（`plugins/corp-mcp-oauth-ext`）、只读挂载目录（`deploy/corp/ext`）、CNB 源码构建镜像以及主题包（`examples/corp-official-theme.zip`）**完全并存**。
 
-详见独立文档：[`docs/corp-ext-standalone-plan.md`](./corp-ext-standalone-plan.md)。
+### 8.1 三种交付形态对比
+
+| 部署形态 | 实现方式 | 适用场景 | 优缺点 |
+|---|---|---|---|
+| **方案 A：CNB 源码构建镜像** | `.cnb.yml` 源码构建 + 叠加 `deploy/corp/Dockerfile` | 希望一个镜像包含全部改动（含 `themes.ts` 422 修复） | 运维最简单；每次同步上游需重新跑一次 CI |
+| **方案 B：Compose 只读挂载** | 官方原版镜像 + 挂载 `deploy/corp/ext` + `PYTHONPATH` | 不改官方镜像、仅需 `corp-mcp-oauth` 扩展 | 最轻量、支持后端彻底关闭员工 `connector_custom` 权限；仍与 Octop 同进程 |
+| **方案 C：独立容器 BFF（推荐生产）** | 独立 `corp-portal` 容器 + Nginx 路径分流 | 承载钉钉 OIDC 桥接、SSO/OA 同步、审批流、审计看板等企业治理能力，希望与 Octop 完全解耦、独立发版 | 进程/依赖/发版完全隔离，天然支持前后端横向扩容；多维护一个轻量容器与反代路由 |
+
+### 8.2 独立容器整体架构
+
+浏览器只访问统一入口，反向代理按路径分流，保证前端与 OAuth 回调同源：
+
+```mermaid
+flowchart LR
+    U["员工 / 管理员浏览器"] -->|HTTPS 统一域名| GW["Nginx 反向代理<br/>(gateway :80 → 8088)"]
+    GW -->|"/api/corp/*"| CP["corp-portal 独立容器<br/>(FastAPI :8090)"]
+    GW -->|"其他所有路径<br/>(含 SSE / WS / oauth/callback)"| OC["Octop 容器<br/>(:8088)"]
+    CP -->|"HTTP 内部调用<br/>透传用户 JWT"| OC
+    CP -->|"corp_mcp_templates<br/>corp_pending_mcp_tokens<br/>只读 user_sso_identities"| PG[("PostgreSQL<br/>(pgvector)")]
+    OC -->|"Octop 核心表"| PG
+```
+
+关键设计原则：
+1. **零侵入 Octop 核心**：`src/octop/` 0 行改动；`corp-portal` 独立构建发布（约 64 MB）。
+2. **统一登录态**：不自建账号体系，复用浏览器的 Octop JWT（`Authorization: Bearer <token>`）。
+3. **OAuth 回调与 MCP 连接仍归 Octop 原生处理**：Token 存储、刷新和 MCP 调用完全复用 Octop 原生能力。
+
+### 8.3 钉钉单点登录免二次授权 MCP 核心原理（已落地验证）
+
+针对企业 MCP 采用 **「钉钉 Token 换取 MCP 自有 Token」** 的认证模式，`corp-portal` 内置了 **钉钉 → 标准 OIDC 桥接层（`services/corp-portal/corp_portal/oidc_bridge.py`）**，实现 **员工只扫一次钉钉码登录 Octop，无需二次点击授权即可直接以本人身份调用企业 MCP**，且对 Octop 核心与企业 MCP 网关均保持 **0 改动**。
+
+#### 默认钉钉 SSO 的断层
+使用 Octop 原生钉钉 SSO 登录时，上游钉钉的 `userAccessToken` 只用于一次性拉取用户资料，随后即被丢弃，不会持久化，也不会透传给 MCP：
+
+```text
+员工扫码 → Octop 拿到钉钉 access_token → 查用户信息 → 签发 Octop JWT → 丢弃钉钉 access_token
+                                                                            ↓
+                                                        后续调用 MCP 时无凭证 → 必须二次授权
+```
+
+#### 桥接方案的三个衔接阶段
+1. **阶段一 · 借道原生 OIDC 截获钉钉 Token**
+   - Octop 后台不直接配“钉钉 SSO”，而是配“标准 OIDC”，签发者（Issuer）指向 `corp-portal` 的 `/api/corp/oidc`。
+   - 员工点击登录时，Octop 生成 `state`、`nonce` 和 PKCE `code_challenge` 后跳到 `GET /api/corp/oidc/authorize`。
+   - `corp-portal` 暂存该 OIDC 会话后，把浏览器重定向到钉钉 OAuth 2.0 扫码页；因此**钉钉回调的第一站是 `corp-portal`**（`GET /api/corp/oidc/dingtalk/callback`），`corp-portal` 用 `authCode` 换取真实的 `dingtalk_access_token` 以及员工的 `unionId`（缺省回退 `openId`）和昵称。
+2. **阶段二 · 登录瞬间静默换票并加密暂存**
+   - 趁 `dingtalk_access_token` 还在本次回调请求的内存里，`corp-portal` 遍历 `corp_mcp_templates` 中所有 `enabled=true` 且配置了 `dingtalk_exchange_url` 的 MCP 模板。
+   - 逐个向对应 MCP 网关发送 `POST <dingtalk_exchange_url>`（请求体 `{"dingtalk_access_token": "..."}`），换回**只属于该员工本人**的 `mcp_access_token`（兼容响应字段 `access_token` / `token` 及 `expires_in`）。
+   - 因为此时 Octop 尚未完成登录、还没签发 Octop JWT，`corp-portal` 还不知道对应的 Octop `user_id`；所以先用 `CORP_SECRET_KEY`（Fernet）加密，以 `(dingtalk_sub, server_name)` 为复合主键暂存到 `corp_pending_mcp_tokens` 中（记录 `expires_at`）。
+   - 单个 MCP 换票失败仅记警告日志，不阻断员工登录 Octop 主系统。
+3. **阶段三 · 以 `unionId` 为锚点认领并静默注入私有 MCP**
+   - `corp-portal` 向 Octop 返回一次性 `code`；Octop 调用 `POST /api/corp/oidc/token`（使用标准库 `parse_qs` 解析表单，校验 `client_id` / `client_secret` 和 PKCE `code_verifier`）。
+   - `corp-portal` 使用进程内生成的 **RS256 密钥对**（通过 `/.well-known/jwks.json` 暴露公钥）签发标准 `id_token`，关键字段 **`sub = unionId`**（`nonce` / `aud` / `iss` 严格匹配）。
+   - Octop 验签通过后签发自身 JWT，并自动在共享 PostgreSQL 的 `user_sso_identities` 表中绑定 `(user_id, provider_id, subject=unionId)`。
+   - 员工进入控制台后，侧边栏自动调用 `GET /api/corp/mcp-templates/my`（也可显式调用 `POST /api/corp/mcp-sync`）：
+     1. 透传员工 JWT 调 Octop `GET /api/auth/me` 取得 `user_id`；
+     2. 查询 PG `user_sso_identities` 找出该 `user_id` 对应的 `subject`（即 `unionId`），并兜底尝试 `username`；
+     3. 从 `corp_pending_mcp_tokens` 取出所有未过期、待同步的 `mcp_access_token`；
+     4. 调 Octop `GET /api/connectors/custom-mcp` 读取现有私有 MCP 列表，合并写入：
+        ```json
+        {
+          "transport": "streamable_http",
+          "url": "<模板 MCP URL>",
+          "display_name": "<员工侧显示名>",
+          "enabled": true,
+          "default_open": true,
+          "shared": false,
+          "visibility": "owner",
+          "headers": {
+            "Authorization": "Bearer <mcp_access_token>"
+          }
+        }
+        ```
+     5. 调 Octop `PUT /api/connectors/custom-mcp` 保存（保留该员工其它自建 MCP），成功后删除已消费的暂存记录，返回 `authorized: true`。
+
+#### 完整交互时序
+
+```mermaid
+sequenceDiagram
+    participant U as 员工浏览器
+    participant OC as Octop 原版
+    participant CP as corp-portal (OIDC 桥接)
+    participant DT as 钉钉 OAuth 2.0
+    participant MCP as 企业 MCP 网关
+    participant PG as PostgreSQL
+
+    U->>OC: 点击「使用 钉钉 继续」（Octop 原生 OIDC）
+    OC->>CP: GET /api/corp/oidc/authorize (PKCE + nonce + state)
+    CP->>DT: 302 跳转 login.dingtalk.com/oauth2/auth
+    DT-->>CP: GET /api/corp/oidc/dingtalk/callback?authCode=...
+    CP->>DT: 换取 dingtalk_access_token + unionId / nick
+    loop 每个配置了 dingtalk_exchange_url 的启用模板
+        CP->>MCP: POST dingtalk_exchange_url (传 dingtalk_access_token)
+        MCP-->>CP: 返回员工专属 mcp_access_token + expires_in
+        CP->>PG: Fernet 加密写入 corp_pending_mcp_tokens(unionId, server_name)
+    end
+    CP-->>OC: 302 /api/auth/oidc/callback?code=...&state=...
+    OC->>CP: POST /api/corp/oidc/token (校验 PKCE)
+    CP-->>OC: 返回 RS256 id_token (sub = unionId)
+    OC->>PG: 写入 user_sso_identities(user_id, subject = unionId)
+    OC-->>U: 登录成功进入控制台（签发 Octop JWT）
+    U->>CP: GET /api/corp/mcp-templates/my（侧边栏自动触发）
+    CP->>OC: GET /api/auth/me（获取 user_id）
+    CP->>PG: 查 user_sso_identities 映射 unionId → 取出 mcp_access_token
+    CP->>OC: GET/PUT /api/connectors/custom-mcp（写入私有 Bearer Header）
+    CP->>PG: 清除已消费的 corp_pending_mcp_tokens 记录
+    CP-->>U: 返回 authorized=true, synced=[...]（0 次点击授权）
+```
+
+> 兼容说明：若某个企业 MCP 暂未提供 `dingtalk_exchange_url`，仍可按原 OAuth 模板配置走 `/api/corp/mcp-templates/{server_name}/authorize` → `/api/connectors/oauth/callback` 一键授权，两种模式可混用。
+
+### 8.4 数据表、安全隔离与已知约束
+
+| 数据表 | 所属 | 关键字段 | 作用与安全策略 |
+|---|---|---|---|
+| `corp_mcp_templates` | `corp-portal` | `server_name`、`url`、`client_id`、`client_secret_enc`、`dingtalk_exchange_url` 等 | 仅管理员可写；`client_secret` 用 `CORP_SECRET_KEY`（Fernet）加密；员工接口不返回 URL / 凭证 |
+| `corp_pending_mcp_tokens` | `corp-portal` | `(dingtalk_sub, server_name)`、`token_enc`、`expires_at` | 登录到进主页期间的短时中转表；Token 全程 Fernet 加密，过期跳过，同步完成后立即删除 |
+| `user_sso_identities` | Octop 原生（只读复用） | `(user_id, provider_id, subject)` | `corp-portal` 仅执行 `SELECT subject ... WHERE user_id = ?`，不修改 Octop 表结构 |
+
+**安全与隔离保证**：
+- **按人严格隔离**：`mcp_access_token` 均由员工本人钉钉扫码换取，并以 `shared=False`、`visibility="owner"` 写入本人私有 `custom-mcp` 配置，其他人不可见、不可复用。
+- **零长期存储钉钉 Token**：`dingtalk_access_token` 仅在回调请求内存中用于一次换票，**不落库、不进日志**。
+- **绕开内网 OAuth 限制**：写入 Octop 的是标准 `Authorization: Bearer <token>` Header，不依赖内网 MCP 的 OAuth 自动发现端点，也不受 Octop 对非 `localhost` OAuth 回调必须 HTTPS 的校验限制。
+- **零改造 MCP 对接**：若公司真实 MCP 网关换票接口的入参/出参字段名不同，只需调整 `corp-portal` 中的 `_default_exchange_mcp_token()`，MCP 网关无需改动。
+
+**已知约束与应对**：
+- **员工角色权限**：独立容器模式通过员工 JWT 调 `PUT /api/connectors/custom-mcp`，因此员工角色需保留 `connector_custom` 权限（靠热插拔主题隐藏连接器菜单）。若要求后端彻底关闭员工 `connector_custom` 权限，则改用方案 B（`deploy/corp/ext` 只读挂载或 CNB 企业镜像）。
+- **Token 过期续期**：若企业 MCP 网关换票接口只返回短期 `access_token`，过期后员工重新点一次「使用 钉钉 继续」登录即可自动换新覆盖。
+- **多副本 OIDC 密钥**：`corp-portal` 当前在进程启动时生成 RS256 密钥对（`OidcKeyPair`）；若部署多个 `corp-portal` 副本，需改为通过环境变量/挂载卷共享同一份 RSA 私钥。
+- **无主题自动触发兜底**：未启用带自动轮询按钮的主题包时，直接访问 `/api/corp/mcp-auth` 或调用 `POST /api/corp/mcp-sync` 同样会触发认领与注入。
+
+### 8.5 实际目录结构与 CNB 制品镜像
+
+```text
+services/corp-portal/
+  Dockerfile                 # python:3.12-slim + PyJWT + fastapi + httpx + psycopg + cryptography
+  pyproject.toml
+  README.md
+  corp_portal/
+    __init__.py
+    app.py                   # FastAPI 入口 + /health + 挂载业务与 OIDC 路由
+    config.py                # PortalSettings + Fernet 密钥构建
+    octop_client.py          # 透传用户 JWT 调用 Octop REST API
+    oidc_bridge.py           # 钉钉 → 标准 OIDC 桥接 + 静默换票
+    store.py                 # PostgreSQL / SQLite 模板与暂存 Token 加密存储
+    router.py                # /api/corp/mcp-templates* + /api/corp/mcp-sync + /api/corp/mcp-auth
+  tests/
+    test_portal.py
+    test_oidc_bridge.py
+deploy/corp/
+  docker-compose.standalone.yml   # 4 容器统一从 docker.cnb.cool 拉取
+  nginx.conf                      # /api/corp/ → corp-portal，其余 → octop
+  .env.example                    # 完整环境变量模板
+```
+
+CNB 制品库已就绪的全部 4 个镜像（`docker-compose.standalone.yml` 默认指向，服务器无需访问 Docker Hub / GHCR）：
+- `docker.cnb.cool/yyf_test/octop/nginx:1.27-alpine`
+- `docker.cnb.cool/yyf_test/octop:latest`
+- `docker.cnb.cool/yyf_test/octop/corp-portal:latest`
+- `docker.cnb.cool/yyf_test/octop/octop-postgres:latest`
+
+### 8.6 服务器一键部署与初始化步骤
+
+1. **拉起 4 个容器**
+   ```bash
+   git clone https://cnb.cool/yyf_test/Octop.git   # 已有仓库则 cd Octop && git pull
+   cd Octop
+   cp deploy/corp/.env.example deploy/corp/.env
+   # 编辑 deploy/corp/.env：填写 CORP_PUBLIC_BASE_URL、CORP_SECRET_KEY、
+   # CORP_OIDC_CLIENT_SECRET、DINGTALK_CLIENT_ID/SECRET、OCTOP_SSRF_ALLOWLIST、OCTOP_DEFAULT_PASSWORD
+   docker login docker.cnb.cool                    # 用户名 cnb，密码填 CNB 访问令牌
+   docker compose -f deploy/corp/docker-compose.standalone.yml pull
+   docker compose -f deploy/corp/docker-compose.standalone.yml up -d
+   ```
+2. **钉钉开放平台**（应用能力 → 登录与分享 → 重定向 URL）：
+   - 登记 `<CORP_PUBLIC_BASE_URL>/api/corp/oidc/dingtalk/callback`。
+3. **Octop 管理员后台**（用户管理 → 单点登录 → OpenID Connect）：
+   - 签发者 URL：`<CORP_PUBLIC_BASE_URL>/api/corp/oidc`
+   - 客户端 ID / 密钥：与 `.env` 中 `CORP_OIDC_CLIENT_ID` / `CORP_OIDC_CLIENT_SECRET` 一致
+   - 授权范围：`openid profile email` → **保存 → 测试连接 → 启用**。
+4. **企业服务授权中心**（`<CORP_PUBLIC_BASE_URL>/api/corp/mcp-auth`）：
+   - 管理员只需填 4 项：**服务标识 / 员工侧显示名 / MCP URL / 钉钉 Token 换票接口（`dingtalk_exchange_url`）**；其余 OAuth 字段全部留空。
+5. **启用企业主题包**（应用设置 → 主题）：
+   - 上传 `examples/corp-official-theme.zip`（CNB 镜像已含 422 修复，支持直接网页上传）。
+
+### 8.7 钉钉免二次授权两套方案对比
+
+| 对比维度 | 方案 1：钉钉 → OIDC 桥接（采用） | 方案 2：原生钉钉 SSO + `unionId` 内部换票 |
+|---|---|---|
+| **Octop 核心改动** | 0 改动 | 0 改动 |
+| **企业 MCP 网关改动** | **0 改动**（复用现有钉钉 Token 换票接口） | 需新增内网高权限 `unionId` 换票接口 |
+| **Token 过期续期** | 过期后员工重新点一次钉钉登录自动刷新 | 支持后台定时静默续期 |
+| **多 MCP 接入成本** | 配 `dingtalk_exchange_url` 即生效 | 每个 MCP 均需单独改造支持 `unionId` 换票 |
+| **安全边界** | 凭钉钉真实用户 Token 换票，最小权限 | 需严格管控内网代换任意用户 Token 的密钥 |
+
+### 8.8 后续可在 `corp-portal` 内平滑扩展的能力
+
+拆出 `corp-portal` 后，所有与 Agent 运行时无关的企业治理能力都可以直接落在这里，不再触碰 Octop：
+1. **企业 SSO / OA 组织架构同步**：定时同步部门/员工 → 调 Octop Admin API 建账号、分配默认专家模板。
+2. **统一审计与用量大盘**：只读查询 PostgreSQL `usage_log` / `audit_log`，对外提供部门维度费用与调用报表。
+3. **审批流集成**：敏感 MCP/专家开通走企微/钉钉/飞书审批，审批通过后自动授权。
+4. **企业统一门户**：把「企业服务授权」「个人额度」「帮助中心」聚合在一个独立前端/BFF 中。
