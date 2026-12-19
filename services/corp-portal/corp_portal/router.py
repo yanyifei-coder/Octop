@@ -20,6 +20,7 @@ class TemplateUpsertBody(BaseModel):
     scope: str = ""
     authorization_endpoint: str = ""
     token_endpoint: str = ""
+    dingtalk_exchange_url: str = ""
     default_open: bool = True
     enabled: bool = True
     description: str = ""
@@ -50,7 +51,64 @@ def _extract_auth_status(spec: Any) -> tuple[bool, bool]:
         authorized = bool(oauth.get("configured"))
         needs_reauth = bool(oauth.get("required")) and not authorized
         return authorized, needs_reauth
+    headers = spec.get("headers")
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "authorization" and str(v or "").strip():
+                return True, False
     return False, bool(spec.get("oauth_required"))
+
+
+async def _sync_pending_mcp_tokens(
+    *,
+    auth: str,
+    user: OctopUser,
+    store: TemplateStore,
+    octop: OctopClient,
+    existing_servers: dict[str, Any] | None = None,
+) -> tuple[list[str], dict[str, Any]]:
+    """Apply any DingTalk-exchanged MCP Bearer tokens into this employee's private custom-mcp."""
+    candidates: list[str] = []
+    for sub in store.lookup_oidc_subjects_for_user(user.id):
+        if sub and sub not in candidates:
+            candidates.append(sub)
+    if user.username and user.username not in candidates:
+        candidates.append(user.username)
+
+    pending_by_sub: list[tuple[str, dict[str, str]]] = []
+    for sub in candidates:
+        tokens = store.get_pending_mcp_tokens(sub)
+        if tokens:
+            pending_by_sub.append((sub, tokens))
+
+    servers = (
+        dict(existing_servers)
+        if existing_servers is not None
+        else await octop.get_custom_mcp_servers(auth)
+    )
+    if not pending_by_sub:
+        return [], servers
+
+    templates = {t.server_name: t for t in store.list_all() if t.enabled}
+    synced: list[str] = []
+    consumed: list[tuple[str, list[str]]] = []
+    for sub, tokens in pending_by_sub:
+        names: list[str] = []
+        for server_name, bearer in tokens.items():
+            tpl = templates.get(server_name)
+            if tpl is None:
+                continue
+            servers[server_name] = tpl.to_user_bearer_mcp_spec(bearer)
+            synced.append(server_name)
+            names.append(server_name)
+        if names:
+            consumed.append((sub, names))
+
+    if synced:
+        servers = await octop.put_custom_mcp_servers(auth, servers)
+        for sub, names in consumed:
+            store.clear_pending_mcp_tokens(sub, names)
+    return synced, servers
 
 
 def _forwarded_headers(request: Request) -> dict[str, str]:
@@ -118,6 +176,7 @@ _PORTAL_HTML = """<!doctype html>
       <div class="full"><label>Scope（可选）</label><input name="scope" placeholder="mcp:read mcp:tools" /></div>
       <div><label>授权端点（内网 IP 必填）</label><input name="authorization_endpoint" placeholder="http://192.168.5.105:8095/oauth/authorize" /></div>
       <div><label>令牌端点（内网 IP 必填）</label><input name="token_endpoint" placeholder="http://192.168.5.105:8095/oauth/token" /></div>
+      <div class="full"><label>钉钉 Token 换票接口（可选，填后员工钉钉登录 Octop 时自动免授权换取 MCP Token）</label><input name="dingtalk_exchange_url" placeholder="http://127.0.0.1:8095/oauth/exchange-dingtalk" /></div>
       <div class="full" style="display:flex; gap:10px; justify-content:flex-end;">
         <button type="submit" class="btn-primary">保存模板</button>
       </div>
@@ -261,11 +320,27 @@ def build_router(*, store: TemplateStore, octop: OctopClient) -> APIRouter:
             raise HTTPException(status_code=404, detail=f"template {server_name!r} not found")
         return {"ok": True, "server_name": server_name}
 
+    @router.post("/mcp-sync", summary="Sync DingTalk-exchanged MCP tokens into current employee")
+    async def sync_my_mcp_tokens(request: Request) -> dict[str, Any]:
+        auth = _require_auth_header(request)
+        user = await octop.get_me(auth)
+        synced, _ = await _sync_pending_mcp_tokens(
+            auth=auth, user=user, store=store, octop=octop
+        )
+        return {"ok": True, "synced": synced}
+
     @router.get("/mcp-templates/my", summary="List enterprise services for employee OAuth")
     async def list_my_services(request: Request) -> dict[str, Any]:
         auth = _require_auth_header(request)
         user = await octop.get_me(auth)
         user_servers = await octop.get_custom_mcp_servers(auth)
+        synced, user_servers = await _sync_pending_mcp_tokens(
+            auth=auth,
+            user=user,
+            store=store,
+            octop=octop,
+            existing_servers=user_servers,
+        )
         items: list[dict[str, Any]] = []
         for tpl in store.list_all():
             if not tpl.enabled:
@@ -278,11 +353,13 @@ def build_router(*, store: TemplateStore, octop: OctopClient) -> APIRouter:
                     "description": tpl.description,
                     "authorized": authorized,
                     "needs_reauth": needs_reauth,
+                    "auto_synced": tpl.server_name in synced,
                 }
             )
         return {
             "user": {"id": user.id, "username": user.username, "is_admin": user.is_admin},
             "services": items,
+            "synced": synced,
         }
 
     @router.post(

@@ -1,4 +1,4 @@
-"""Encrypted template storage supporting PostgreSQL and SQLite."""
+"""Encrypted template and DingTalk-exchanged MCP token storage (PostgreSQL & SQLite)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from cryptography.fernet import Fernet
 
 _SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-_DDL_SQL = """
+_DDL_TEMPLATES_SQL = """
 CREATE TABLE IF NOT EXISTS corp_mcp_templates (
     server_name TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS corp_mcp_templates (
     scope TEXT NOT NULL DEFAULT '',
     authorization_endpoint TEXT NOT NULL DEFAULT '',
     token_endpoint TEXT NOT NULL DEFAULT '',
+    dingtalk_exchange_url TEXT NOT NULL DEFAULT '',
     default_open INTEGER NOT NULL DEFAULT 1,
     enabled INTEGER NOT NULL DEFAULT 1,
     description TEXT NOT NULL DEFAULT '',
@@ -30,10 +31,21 @@ CREATE TABLE IF NOT EXISTS corp_mcp_templates (
 )
 """
 
+_DDL_PENDING_TOKENS_SQL = """
+CREATE TABLE IF NOT EXISTS corp_pending_mcp_tokens (
+    dingtalk_sub TEXT NOT NULL,
+    server_name TEXT NOT NULL,
+    token_enc TEXT NOT NULL,
+    expires_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (dingtalk_sub, server_name)
+)
+"""
+
 
 @dataclass(frozen=True)
 class OAuthMcpTemplate:
-    """Admin-defined OAuth MCP template (no per-user tokens)."""
+    """Admin-defined enterprise MCP template (OAuth or DingTalk token-exchange)."""
 
     server_name: str
     display_name: str
@@ -43,6 +55,7 @@ class OAuthMcpTemplate:
     scope: str = ""
     authorization_endpoint: str = ""
     token_endpoint: str = ""
+    dingtalk_exchange_url: str = ""
     default_open: bool = True
     enabled: bool = True
     description: str = ""
@@ -57,6 +70,7 @@ class OAuthMcpTemplate:
             "scope": self.scope,
             "authorization_endpoint": self.authorization_endpoint,
             "token_endpoint": self.token_endpoint,
+            "dingtalk_exchange_url": self.dingtalk_exchange_url,
             "default_open": self.default_open,
             "enabled": self.enabled,
             "description": self.description,
@@ -85,6 +99,19 @@ class OAuthMcpTemplate:
             spec["oauth_client"] = oauth_client
         return spec
 
+    def to_user_bearer_mcp_spec(self, bearer_token: str) -> dict[str, Any]:
+        """Build a per-user private custom-mcp spec authenticated by an exchanged Bearer token."""
+        return {
+            "transport": "streamable_http",
+            "url": self.url,
+            "display_name": self.display_name or self.server_name,
+            "enabled": self.enabled,
+            "default_open": self.default_open,
+            "shared": False,
+            "visibility": "owner",
+            "headers": {"Authorization": f"Bearer {bearer_token}"},
+        }
+
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> OAuthMcpTemplate:
         name = str(raw.get("server_name") or "").strip()
@@ -102,6 +129,9 @@ class OAuthMcpTemplate:
         client_id = str(raw.get("client_id") or "").strip()
         if (auth_ep or token_ep) and not client_id:
             raise ValueError("client_id is required when custom OAuth endpoints are specified")
+        dt_exchange = str(raw.get("dingtalk_exchange_url") or "").strip()
+        if dt_exchange and not dt_exchange.startswith(("http://", "https://")):
+            raise ValueError("dingtalk_exchange_url must start with http:// or https://")
 
         return cls(
             server_name=name,
@@ -112,6 +142,7 @@ class OAuthMcpTemplate:
             scope=str(raw.get("scope") or "").strip(),
             authorization_endpoint=auth_ep,
             token_endpoint=token_ep,
+            dingtalk_exchange_url=dt_exchange,
             default_open=bool(raw.get("default_open", True)),
             enabled=bool(raw.get("enabled", True)),
             description=str(raw.get("description") or "").strip(),
@@ -119,7 +150,7 @@ class OAuthMcpTemplate:
 
 
 class TemplateStore:
-    """Persist encrypted OAuth MCP templates in PostgreSQL or SQLite."""
+    """Persist encrypted MCP templates and exchanged Bearer tokens in PostgreSQL or SQLite."""
 
     def __init__(self, *, database_url: str, fernet: Fernet) -> None:
         self._database_url = database_url
@@ -151,8 +182,20 @@ class TemplateStore:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             cur = conn.cursor()
-            cur.execute(_DDL_SQL)
+            cur.execute(_DDL_TEMPLATES_SQL)
+            cur.execute(_DDL_PENDING_TOKENS_SQL)
             conn.commit()
+        # Safe additive migration if corp_mcp_templates existed from v0.1.0
+        try:
+            with self._connect() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    "ALTER TABLE corp_mcp_templates "
+                    "ADD COLUMN dingtalk_exchange_url TEXT NOT NULL DEFAULT ''"
+                )
+                conn.commit()
+        except Exception:
+            pass
 
     def _seal(self, plaintext: str) -> str:
         if not plaintext:
@@ -174,15 +217,17 @@ class TemplateStore:
             scope=str(row[5] or ""),
             authorization_endpoint=str(row[6] or ""),
             token_endpoint=str(row[7] or ""),
-            default_open=bool(row[8]),
-            enabled=bool(row[9]),
-            description=str(row[10] or ""),
+            dingtalk_exchange_url=str(row[8] or ""),
+            default_open=bool(row[9]),
+            enabled=bool(row[10]),
+            description=str(row[11] or ""),
         )
 
     def list_all(self) -> list[OAuthMcpTemplate]:
         sql = (
             "SELECT server_name, display_name, url, client_id, client_secret_enc, "
-            "scope, authorization_endpoint, token_endpoint, default_open, enabled, description "
+            "scope, authorization_endpoint, token_endpoint, dingtalk_exchange_url, "
+            "default_open, enabled, description "
             "FROM corp_mcp_templates ORDER BY server_name ASC"
         )
         with self._connect() as conn:
@@ -195,7 +240,8 @@ class TemplateStore:
         ph = self._ph()
         sql = (
             "SELECT server_name, display_name, url, client_id, client_secret_enc, "
-            "scope, authorization_endpoint, token_endpoint, default_open, enabled, description "
+            "scope, authorization_endpoint, token_endpoint, dingtalk_exchange_url, "
+            "default_open, enabled, description "
             f"FROM corp_mcp_templates WHERE server_name = {ph}"
         )
         with self._connect() as conn:
@@ -219,18 +265,19 @@ class TemplateStore:
                     scope=template.scope,
                     authorization_endpoint=template.authorization_endpoint,
                     token_endpoint=template.token_endpoint,
+                    dingtalk_exchange_url=template.dingtalk_exchange_url,
                     default_open=template.default_open,
                     enabled=template.enabled,
                     description=template.description,
                 )
 
         ph = self._ph()
-        placeholders = ", ".join([ph] * 12)
+        placeholders = ", ".join([ph] * 13)
         sql = (
             "INSERT INTO corp_mcp_templates ("
             "server_name, display_name, url, client_id, client_secret_enc, "
-            "scope, authorization_endpoint, token_endpoint, default_open, enabled, "
-            "description, updated_at"
+            "scope, authorization_endpoint, token_endpoint, dingtalk_exchange_url, "
+            "default_open, enabled, description, updated_at"
             f") VALUES ({placeholders}) "
             "ON CONFLICT(server_name) DO UPDATE SET "
             "display_name = excluded.display_name, "
@@ -240,6 +287,7 @@ class TemplateStore:
             "scope = excluded.scope, "
             "authorization_endpoint = excluded.authorization_endpoint, "
             "token_endpoint = excluded.token_endpoint, "
+            "dingtalk_exchange_url = excluded.dingtalk_exchange_url, "
             "default_open = excluded.default_open, "
             "enabled = excluded.enabled, "
             "description = excluded.description, "
@@ -254,6 +302,7 @@ class TemplateStore:
             template.scope,
             template.authorization_endpoint,
             template.token_endpoint,
+            template.dingtalk_exchange_url,
             1 if template.default_open else 0,
             1 if template.enabled else 0,
             template.description,
@@ -274,3 +323,81 @@ class TemplateStore:
             deleted = cur.rowcount > 0
             conn.commit()
         return deleted
+
+    # ── Pending DingTalk-exchanged MCP tokens ────────────────────────────────
+
+    def save_pending_mcp_token(
+        self,
+        *,
+        dingtalk_sub: str,
+        server_name: str,
+        access_token: str,
+        expires_in: float = 3600.0,
+    ) -> None:
+        ph = self._ph()
+        now = time.time()
+        sql = (
+            "INSERT INTO corp_pending_mcp_tokens "
+            "(dingtalk_sub, server_name, token_enc, expires_at, updated_at) "
+            f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}) "
+            "ON CONFLICT(dingtalk_sub, server_name) DO UPDATE SET "
+            "token_enc = excluded.token_enc, "
+            "expires_at = excluded.expires_at, "
+            "updated_at = excluded.updated_at"
+        )
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                sql,
+                (dingtalk_sub, server_name, self._seal(access_token), now + expires_in, now),
+            )
+            conn.commit()
+
+    def get_pending_mcp_tokens(self, dingtalk_sub: str) -> dict[str, str]:
+        """Return unexpired ``{server_name: access_token}`` for one DingTalk subject."""
+        ph = self._ph()
+        sql = (
+            "SELECT server_name, token_enc, expires_at "
+            f"FROM corp_pending_mcp_tokens WHERE dingtalk_sub = {ph}"
+        )
+        now = time.time()
+        out: dict[str, str] = {}
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, (dingtalk_sub,))
+            rows = cur.fetchall()
+        for server_name, token_enc, expires_at in rows:
+            if float(expires_at or 0) > now:
+                try:
+                    out[str(server_name)] = self._open(str(token_enc))
+                except Exception:
+                    continue
+        return out
+
+    def clear_pending_mcp_tokens(self, dingtalk_sub: str, server_names: list[str]) -> None:
+        if not server_names:
+            return
+        ph = self._ph()
+        with self._connect() as conn:
+            cur = conn.cursor()
+            for name in server_names:
+                cur.execute(
+                    f"DELETE FROM corp_pending_mcp_tokens "
+                    f"WHERE dingtalk_sub = {ph} AND server_name = {ph}",
+                    (dingtalk_sub, name),
+                )
+            conn.commit()
+
+    def lookup_oidc_subjects_for_user(self, user_id: int) -> list[str]:
+        """Best-effort read of Octop's shared ``sso_identities`` table for OIDC subjects."""
+        ph = self._ph()
+        try:
+            with self._connect() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    f"SELECT subject FROM sso_identities WHERE user_id = {ph}",
+                    (user_id,),
+                )
+                return [str(r[0]) for r in cur.fetchall() if r and r[0]]
+        except Exception:
+            return []

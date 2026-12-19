@@ -40,6 +40,11 @@ services:
       - OCTOP_INTERNAL_URL=http://octop:8088
       - DATABASE_URL=postgresql://${OCTOP_PG_USER:-octop}:${OCTOP_PG_PASSWORD:-octop}@postgres:5432/${OCTOP_PG_DB:-octop}
       - CORP_SECRET_KEY=${CORP_SECRET_KEY:-change-me-to-a-strong-corp-secret}
+      - CORP_PUBLIC_BASE_URL=${CORP_PUBLIC_BASE_URL:-}
+      - CORP_OIDC_CLIENT_ID=${CORP_OIDC_CLIENT_ID:-octop-oidc}
+      - CORP_OIDC_CLIENT_SECRET=${CORP_OIDC_CLIENT_SECRET:-octop-oidc-secret}
+      - DINGTALK_CLIENT_ID=${DINGTALK_CLIENT_ID:-}
+      - DINGTALK_CLIENT_SECRET=${DINGTALK_CLIENT_SECRET:-}
 
   octop:
     image: ${OCTOP_IMAGE:-ghcr.nju.edu.cn/tencentcloud/octop:latest}

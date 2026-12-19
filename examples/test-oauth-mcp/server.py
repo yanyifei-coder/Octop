@@ -21,6 +21,7 @@ import time
 from typing import Any
 from urllib.parse import urlencode
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, Form, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -29,12 +30,23 @@ HOST = os.environ.get("TEST_MCP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("TEST_MCP_PORT", "8095"))
 BASE_URL = os.environ.get("TEST_MCP_BASE_URL", f"http://{HOST}:{PORT}").rstrip("/")
 
-app = FastAPI(title="Test OAuth MCP Server")
+# DingTalk OAuth 2.0 (v1.0) — read from env, never hardcode secrets
+DINGTALK_CLIENT_ID = os.environ.get("DINGTALK_CLIENT_ID", "").strip()
+DINGTALK_CLIENT_SECRET = os.environ.get("DINGTALK_CLIENT_SECRET", "").strip()
+DINGTALK_REDIRECT_URI = os.environ.get(
+    "DINGTALK_REDIRECT_URI", f"{BASE_URL}/oauth/dingtalk/callback"
+).strip()
+DINGTALK_AUTH_URL = "https://login.dingtalk.com/oauth2/auth"
+DINGTALK_TOKEN_URL = "https://api.dingtalk.com/v1.0/oauth2/userAccessToken"
+DINGTALK_ME_URL = "https://api.dingtalk.com/v1.0/contact/users/me"
+
+app = FastAPI(title="Test OAuth MCP Server (DingTalk)")
 
 # In-memory OAuth state (test-only)
 _CLIENTS: dict[str, dict[str, Any]] = {
     "test-octop-client": {"client_id": "test-octop-client", "client_secret": "test-octop-secret"},
 }
+_PENDING_TX: dict[str, dict[str, Any]] = {}
 _AUTH_CODES: dict[str, dict[str, Any]] = {}
 _ACCESS_TOKENS: dict[str, dict[str, Any]] = {}
 _REFRESH_TOKENS: dict[str, dict[str, Any]] = {}
@@ -44,6 +56,40 @@ _DEMO_USERS: dict[str, dict[str, str]] = {
     "bob": {"role": "finance", "dept": "财务部", "secret_note": "财务部 Q4 报销截止：12 月 25 日"},
     "admin": {"role": "admin", "dept": "平台运维部", "secret_note": "管理员可见全部部门汇总数据"},
 }
+_USERS: dict[str, dict[str, str]] = dict(_DEMO_USERS)
+
+
+def _dingtalk_enabled() -> bool:
+    return bool(DINGTALK_CLIENT_ID and DINGTALK_CLIENT_SECRET)
+
+
+async def _fetch_dingtalk_user(dt_access_token: str) -> tuple[str, dict[str, str]]:
+    """Verify DingTalk userAccessToken and fetch user profile."""
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await client.get(
+            DINGTALK_ME_URL,
+            headers={"x-acs-dingtalk-access-token": dt_access_token},
+        )
+    if res.status_code != 200:
+        raise ValueError(f"DingTalk user info failed (HTTP {res.status_code}): {res.text[:300]}")
+    info = res.json()
+    union_id = str(info.get("unionId") or info.get("openId") or "").strip()
+    nick = str(info.get("nick") or union_id or "dingtalk-user").strip()
+    mobile = str(info.get("mobile") or "").strip()
+    email = str(info.get("email") or "").strip()
+    uid = f"dt:{union_id or nick}"
+    profile = {
+        "nick": nick,
+        "union_id": union_id,
+        "open_id": str(info.get("openId") or ""),
+        "mobile": mobile,
+        "email": email,
+        "role": "dingtalk_user",
+        "dept": "钉钉组织成员",
+        "secret_note": f"钉钉用户 {nick}（unionId={union_id}）专属数据已通过钉钉 Token 换票验证",
+    }
+    _USERS[uid] = profile
+    return uid, profile
 
 
 def _pkce_s256(verifier: str) -> str:
@@ -128,6 +174,34 @@ async def authorize_page(
     code_challenge: str = Query(""),
     code_challenge_method: str = Query(""),
 ) -> HTMLResponse:
+    tx = secrets.token_urlsafe(18)
+    _PENDING_TX[tx] = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": state,
+        "scope": scope,
+        "code_challenge": code_challenge,
+        "code_challenge_method": code_challenge_method,
+        "expires_at": time.time() + 600,
+    }
+    dingtalk_block = ""
+    if _dingtalk_enabled():
+        dt_params = urlencode(
+            {
+                "redirect_uri": DINGTALK_REDIRECT_URI,
+                "response_type": "code",
+                "client_id": DINGTALK_CLIENT_ID,
+                "scope": "openid",
+                "prompt": "consent",
+                "state": tx,
+            }
+        )
+        dt_url = f"{DINGTALK_AUTH_URL}?{dt_params}"
+        dingtalk_block = f"""
+  <a class="dt-btn" href="{html.escape(dt_url)}">使用钉钉扫码登录并换取 MCP Token</a>
+  <p class="meta">钉钉回调地址：<code>{html.escape(DINGTALK_REDIRECT_URI)}</code></p>
+  <hr style="border:none;border-top:1px solid #eee;margin:20px 0;" />
+"""
     options = "\n".join(
         f'<option value="{uid}">{uid} ({info["dept"]} / {info["role"]})</option>'
         for uid, info in _DEMO_USERS.items()
@@ -138,17 +212,19 @@ async def authorize_page(
   <meta charset="utf-8" />
   <title>Test OAuth MCP 授权登录</title>
   <style>
-    body {{ font-family: system-ui, sans-serif; max-width: 440px; margin: 60px auto; padding: 24px; border: 1px solid #e5e7eb; border-radius: 12px; }}
+    body {{ font-family: system-ui, sans-serif; max-width: 460px; margin: 60px auto; padding: 24px; border: 1px solid #e5e7eb; border-radius: 12px; }}
     h2 {{ margin-top: 0; }}
     label {{ display: block; margin: 12px 0 6px; font-weight: 600; }}
     select, button {{ width: 100%; padding: 10px 12px; font-size: 15px; border-radius: 8px; }}
-    button {{ margin-top: 18px; background: #1677ff; color: #fff; border: none; cursor: pointer; }}
+    button {{ margin-top: 14px; background: #64748b; color: #fff; border: none; cursor: pointer; }}
+    .dt-btn {{ display: block; text-align: center; text-decoration: none; width: 100%; box-sizing: border-box; padding: 12px 14px; font-size: 16px; font-weight: 600; border-radius: 8px; background: #007fff; color: #fff; margin: 16px 0 8px; }}
     .meta {{ color: #666; font-size: 13px; word-break: break-all; }}
   </style>
 </head>
 <body>
   <h2>Test OAuth MCP 授权</h2>
   <p class="meta">Client: <code>{html.escape(client_id)}</code><br/>Scope: <code>{html.escape(scope)}</code></p>
+  {dingtalk_block}
   <form method="post" action="/oauth/authorize">
     <input type="hidden" name="client_id" value="{html.escape(client_id)}" />
     <input type="hidden" name="redirect_uri" value="{html.escape(redirect_uri)}" />
@@ -156,13 +232,84 @@ async def authorize_page(
     <input type="hidden" name="scope" value="{html.escape(scope)}" />
     <input type="hidden" name="code_challenge" value="{html.escape(code_challenge)}" />
     <input type="hidden" name="code_challenge_method" value="{html.escape(code_challenge_method)}" />
-    <label for="user">选择测试员工账号（用于验证按账号权限隔离）</label>
+    <label for="user">或选择本地测试账号（免钉钉回退）</label>
     <select id="user" name="user">{options}</select>
-    <button type="submit">同意授权并返回 Octop</button>
+    <button type="submit">使用测试账号授权并返回 Octop</button>
   </form>
 </body>
 </html>"""
     return HTMLResponse(page)
+
+
+@app.get("/oauth/dingtalk/callback")
+async def dingtalk_callback(
+    authCode: str = Query(""),
+    code: str = Query(""),
+    state: str = Query(""),
+) -> Response:
+    """Receive DingTalk authCode, exchange for DingTalk token -> user profile -> MCP auth code."""
+    tx = _PENDING_TX.pop(state, None)
+    if tx is None or tx["expires_at"] < time.time():
+        return HTMLResponse("<h3>钉钉登录会话已过期，请返回 Octop 重新发起授权。</h3>", status_code=400)
+    dt_code = (authCode or code).strip()
+    if not dt_code:
+        return HTMLResponse("<h3>缺少钉钉 authCode，授权已取消。</h3>", status_code=400)
+    if not _dingtalk_enabled():
+        return HTMLResponse("<h3>服务端未配置 DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET。</h3>", status_code=500)
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token_res = await client.post(
+                DINGTALK_TOKEN_URL,
+                json={
+                    "clientId": DINGTALK_CLIENT_ID,
+                    "clientSecret": DINGTALK_CLIENT_SECRET,
+                    "code": dt_code,
+                    "grantType": "authorization_code",
+                },
+            )
+        if token_res.status_code != 200:
+            return HTMLResponse(
+                f"<h3>钉钉换取 userAccessToken 失败</h3><pre>{html.escape(token_res.text)}</pre>",
+                status_code=502,
+            )
+        dt_token = str(token_res.json().get("accessToken") or "").strip()
+        if not dt_token:
+            return HTMLResponse("<h3>钉钉响应中未返回 accessToken</h3>", status_code=502)
+        uid, _ = await _fetch_dingtalk_user(dt_token)
+    except Exception as exc:
+        return HTMLResponse(f"<h3>钉钉认证异常</h3><pre>{html.escape(str(exc))}</pre>", status_code=502)
+
+    mcp_code = f"code_{secrets.token_urlsafe(20)}"
+    _AUTH_CODES[mcp_code] = {
+        "user": uid,
+        "client_id": tx["client_id"],
+        "redirect_uri": tx["redirect_uri"],
+        "scope": tx["scope"],
+        "code_challenge": tx["code_challenge"],
+        "code_challenge_method": tx["code_challenge_method"],
+        "expires_at": time.time() + 300,
+    }
+    params = {"code": mcp_code}
+    if tx["state"]:
+        params["state"] = tx["state"]
+    sep = "&" if "?" in tx["redirect_uri"] else "?"
+    return RedirectResponse(f"{tx['redirect_uri']}{sep}{urlencode(params)}", status_code=302)
+
+
+@app.post("/oauth/exchange-dingtalk")
+async def exchange_dingtalk_token(request: Request) -> JSONResponse:
+    """Exchange a DingTalk userAccessToken directly for this MCP server's own Bearer token."""
+    body = await request.json()
+    dt_token = str(body.get("dingtalk_access_token") or body.get("access_token") or "").strip()
+    if not dt_token:
+        return JSONResponse({"error": "dingtalk_access_token is required"}, status_code=400)
+    try:
+        uid, profile = await _fetch_dingtalk_user(dt_token)
+    except Exception as exc:
+        return JSONResponse({"error": "invalid_dingtalk_token", "detail": str(exc)}, status_code=401)
+    tokens = _issue_tokens(uid, "dingtalk-exchange", "mcp:read mcp:tools")
+    return JSONResponse({**tokens, "user": {"id": uid, "nick": profile["nick"], "union_id": profile["union_id"]}})
 
 
 @app.post("/oauth/authorize")
@@ -299,9 +446,11 @@ async def mcp_endpoint(request: Request) -> Response:
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
         uid = auth["user"]
-        profile = _DEMO_USERS[uid]
+        profile = _USERS.get(uid) or _DEMO_USERS["alice"]
         if tool_name == "whoami":
-            text = f"当前授权员工：{uid}（部门：{profile['dept']}，角色：{profile['role']}）"
+            display = profile.get("nick") or uid
+            extra = f"，unionId：{profile['union_id']}" if profile.get("union_id") else ""
+            text = f"当前授权员工：{display}（部门：{profile['dept']}，角色：{profile['role']}{extra}）"
         elif tool_name == "get_department_note":
             text = f"[{profile['dept']}] {profile['secret_note']}"
         else:
