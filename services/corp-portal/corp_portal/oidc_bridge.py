@@ -15,7 +15,7 @@ import logging
 import secrets
 import time
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 
 import httpx
 import jwt
@@ -285,8 +285,9 @@ def build_oidc_router(
         if "application/json" in ctype:
             data = dict(await request.json())
         else:
-            form = await request.form()
-            data = {k: str(v) for k, v in form.items()}
+            raw_body = (await request.body()).decode("utf-8", errors="replace")
+            parsed = parse_qs(raw_body, keep_blank_values=True)
+            data = {k: vals[0] for k, vals in parsed.items() if vals}
 
         # Support client_secret_basic or client_secret_post
         cid = str(data.get("client_id") or "")
