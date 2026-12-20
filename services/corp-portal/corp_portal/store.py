@@ -353,6 +353,18 @@ class TemplateStore:
             )
             conn.commit()
 
+    def has_pending_mcp_tokens(self) -> bool:
+        """Fast check whether any unexpired pending DingTalk-exchanged token exists."""
+        ph = self._ph()
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT 1 FROM corp_pending_mcp_tokens WHERE expires_at > {ph} LIMIT 1",
+                (now,),
+            )
+            return cur.fetchone() is not None
+
     def get_pending_mcp_tokens(self, dingtalk_sub: str) -> dict[str, str]:
         """Return unexpired ``{server_name: access_token}`` for one DingTalk subject."""
         ph = self._ph()

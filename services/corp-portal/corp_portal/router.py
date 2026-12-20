@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -287,6 +288,14 @@ load();
 
 def build_router(*, store: TemplateStore, octop: OctopClient) -> APIRouter:
     router = APIRouter(prefix="/api/corp", tags=["corp-portal"])
+    user_sync_locks: dict[int, asyncio.Lock] = {}
+
+    def _user_lock(user_id: int) -> asyncio.Lock:
+        lock = user_sync_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            user_sync_locks[user_id] = lock
+        return lock
 
     @router.get("/mcp-templates", summary="List enterprise OAuth MCP templates (admin)")
     async def list_templates(request: Request) -> dict[str, Any]:
@@ -320,27 +329,37 @@ def build_router(*, store: TemplateStore, octop: OctopClient) -> APIRouter:
             raise HTTPException(status_code=404, detail=f"template {server_name!r} not found")
         return {"ok": True, "server_name": server_name}
 
-    @router.post("/mcp-sync", summary="Sync DingTalk-exchanged MCP tokens into current employee")
+    @router.api_route(
+        "/mcp-sync",
+        methods=["GET", "POST"],
+        summary="Sync DingTalk-exchanged MCP tokens into current employee",
+    )
     async def sync_my_mcp_tokens(request: Request) -> dict[str, Any]:
-        auth = _require_auth_header(request)
+        # Fast-path for Nginx mirror: avoid calling Octop when no login is pending sync.
+        if not store.has_pending_mcp_tokens():
+            return {"ok": True, "synced": [], "skipped": True}
+        auth = request.headers.get("authorization", "").strip()
+        if not auth:
+            raise HTTPException(status_code=401, detail="Missing Authorization header")
         user = await octop.get_me(auth)
-        synced, _ = await _sync_pending_mcp_tokens(
-            auth=auth, user=user, store=store, octop=octop
-        )
+        async with _user_lock(user.id):
+            synced, _ = await _sync_pending_mcp_tokens(
+                auth=auth, user=user, store=store, octop=octop
+            )
         return {"ok": True, "synced": synced}
 
     @router.get("/mcp-templates/my", summary="List enterprise services for employee OAuth")
     async def list_my_services(request: Request) -> dict[str, Any]:
         auth = _require_auth_header(request)
         user = await octop.get_me(auth)
-        user_servers = await octop.get_custom_mcp_servers(auth)
-        synced, user_servers = await _sync_pending_mcp_tokens(
-            auth=auth,
-            user=user,
-            store=store,
-            octop=octop,
-            existing_servers=user_servers,
-        )
+        if store.has_pending_mcp_tokens():
+            async with _user_lock(user.id):
+                synced, user_servers = await _sync_pending_mcp_tokens(
+                    auth=auth, user=user, store=store, octop=octop
+                )
+        else:
+            synced = []
+            user_servers = await octop.get_custom_mcp_servers(auth)
         items: list[dict[str, Any]] = []
         for tpl in store.list_all():
             if not tpl.enabled:

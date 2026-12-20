@@ -193,3 +193,73 @@ def test_dingtalk_oidc_bridge_and_silent_mcp_sync(tmp_path: Path) -> None:
     assert saved_spec["headers"]["Authorization"] == "Bearer mcp-bearer-token-alice"
     assert saved_spec["shared"] is False
     assert saved_spec["visibility"] == "owner"
+
+
+def test_mcp_sync_get_fast_path_and_idempotency(tmp_path: Path) -> None:
+    store = TemplateStore(
+        database_url=f"sqlite:///{tmp_path / 'sync.db'}",
+        fernet=build_fernet("test-sync-secret"),
+    )
+    fake_octop = FakeOctopClient()
+    get_me_calls = 0
+    put_calls = 0
+    orig_get_me = fake_octop.get_me
+    orig_put = fake_octop.put_custom_mcp_servers
+
+    async def counting_get_me(auth_header: str) -> OctopUser:
+        nonlocal get_me_calls
+        get_me_calls += 1
+        return await orig_get_me(auth_header)
+
+    async def counting_put(auth_header: str, servers: dict[str, Any]) -> dict[str, Any]:
+        nonlocal put_calls
+        put_calls += 1
+        return await orig_put(auth_header, servers)
+
+    fake_octop.get_me = counting_get_me  # type: ignore[method-assign]
+    fake_octop.put_custom_mcp_servers = counting_put  # type: ignore[method-assign]
+
+    app = create_app(store=store, octop=fake_octop)  # type: ignore[arg-type]
+    client = TestClient(app)
+
+    # Admin creates template
+    client.put(
+        "/api/corp/mcp-templates/corp-rd",
+        headers={"Authorization": "Bearer admin-jwt"},
+        json={
+            "display_name": "公司研发服务",
+            "url": "http://127.0.0.1:8095/mcp",
+            "dingtalk_exchange_url": "http://127.0.0.1:8095/oauth/exchange-dingtalk",
+        },
+    )
+    get_me_calls = 0
+
+    # Empty pending table: GET /mcp-sync skips immediately without calling Octop
+    empty_res = client.get("/api/corp/mcp-sync", headers={"Authorization": "Bearer dt-alice-jwt"})
+    assert empty_res.status_code == 200
+    assert empty_res.json() == {"ok": True, "synced": [], "skipped": True}
+    assert get_me_calls == 0
+    assert put_calls == 0
+
+    # Pending token exists: GET /mcp-sync (from Nginx mirror) claims and writes it once
+    store.save_pending_mcp_token(
+        dingtalk_sub="union-alice-001",
+        server_name="corp-rd",
+        access_token="mcp-mirror-token",
+        expires_in=3600.0,
+    )
+    sync_res = client.get("/api/corp/mcp-sync", headers={"Authorization": "Bearer dt-alice-jwt"})
+    assert sync_res.status_code == 200
+    assert sync_res.json() == {"ok": True, "synced": ["corp-rd"]}
+    assert put_calls == 1
+    assert fake_octop.servers_by_user[10]["corp-rd"]["headers"]["Authorization"] == (
+        "Bearer mcp-mirror-token"
+    )
+
+    # Second GET /mcp-sync fast-paths again with zero Octop calls
+    get_me_calls = 0
+    again_res = client.get("/api/corp/mcp-sync", headers={"Authorization": "Bearer dt-alice-jwt"})
+    assert again_res.status_code == 200
+    assert again_res.json() == {"ok": True, "synced": [], "skipped": True}
+    assert get_me_calls == 0
+    assert put_calls == 1
