@@ -37,8 +37,16 @@ stages:
   image: docker:24
   before_script:
     - export LOGIN_HOST="${REGISTRY_HOST:-$CI_REGISTRY}" LOGIN_USER="${REGISTRY_USER:-$CI_REGISTRY_USER}" LOGIN_PASS="${REGISTRY_PASSWORD:-$CI_REGISTRY_PASSWORD}"
-    - export IMAGE_PREFIX="${IMAGE_PREFIX:-$CI_REGISTRY_IMAGE}" PUSH_PREFIX="${IMAGE_PREFIX}"
-    - printf '%s' "$LOGIN_PASS" | docker login -u "$LOGIN_USER" --password-stdin "$LOGIN_HOST"
+    - export IMAGE_PREFIX="${IMAGE_PREFIX:-$CI_REGISTRY_IMAGE}" DO_PUSH=true
+    - if [ -z "$IMAGE_PREFIX" ]; then export IMAGE_PREFIX="octop-local"; fi
+    - export PUSH_PREFIX="$IMAGE_PREFIX"
+    - |
+      if [ -n "$LOGIN_HOST" ] && [ -n "$LOGIN_USER" ] && [ -n "$LOGIN_PASS" ]; then
+        printf '%s' "$LOGIN_PASS" | docker login -u "$LOGIN_USER" --password-stdin "$LOGIN_HOST"
+      else
+        export DO_PUSH=false
+        echo "未配置远程镜像仓库登录信息：将只在构建机本地 Docker 生成镜像（不推送远程仓库）。"
+      fi
     - |
       # 若配置了 CNB 基础镜像拉取凭据，则登录 docker.cnb.cool 便于拉基础镜像
       if [ -n "${DOCKERHUB_CNB_USER:-}" ] && [ -n "${DOCKERHUB_CNB_PASS:-}" ]; then
@@ -74,8 +82,13 @@ build-octop-corp-image:
         VER_TAG="corp-${CI_COMMIT_SHORT_SHA}"
       fi
       docker build --pull=false -f deploy/corp/Dockerfile --build-arg OCTOP_BASE_IMAGE=octop-base:local --build-arg PIP_INDEX_URL="$PIP_INDEX_URL" -t "${PUSH_PREFIX}:latest" -t "${PUSH_PREFIX}:${VER_TAG}" .
-    - docker push "${PUSH_PREFIX}:latest"
-    - docker push "${PUSH_PREFIX}:${VER_TAG}"
+    - |
+      if [ "$DO_PUSH" = "true" ]; then
+        docker push "${PUSH_PREFIX}:latest"
+        docker push "${PUSH_PREFIX}:${VER_TAG}"
+      else
+        echo "已构建本地镜像：${PUSH_PREFIX}:latest 和 ${PUSH_PREFIX}:${VER_TAG}"
+      fi
 
 build-corp-portal-image:
   extends: .docker-build
@@ -98,8 +111,13 @@ build-corp-portal-image:
         VER_TAG="${CI_COMMIT_SHORT_SHA}"
       fi
       docker build -f services/corp-portal/Dockerfile --build-arg PIP_INDEX_URL="$PIP_INDEX_URL" -t "${PUSH_PREFIX}/corp-portal:latest" -t "${PUSH_PREFIX}/corp-portal:${VER_TAG}" .
-    - docker push "${PUSH_PREFIX}/corp-portal:latest"
-    - docker push "${PUSH_PREFIX}/corp-portal:${VER_TAG}"
+    - |
+      if [ "$DO_PUSH" = "true" ]; then
+        docker push "${PUSH_PREFIX}/corp-portal:latest"
+        docker push "${PUSH_PREFIX}/corp-portal:${VER_TAG}"
+      else
+        echo "已构建本地镜像：${PUSH_PREFIX}/corp-portal:latest 和 ${PUSH_PREFIX}/corp-portal:${VER_TAG}"
+      fi
 
 build-postgres-image:
   extends: .docker-build
