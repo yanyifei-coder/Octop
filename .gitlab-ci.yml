@@ -14,14 +14,13 @@
 #     IMAGE_PREFIX        镜像推送前缀（含仓库地址与命名空间，如 harbor.corp.local/octop）
 #     DOCKERHUB_CNB_USER / DOCKERHUB_CNB_PASS（可选）CNB 基础镜像 docker.cnb.cool 拉取凭据
 #
-# Runner 要求：Linux Docker executor 且 config.toml 中 privileged = true（用于 docker:dind）。
-# 若 Runner 有专属 tag 限制，请在下方各 job 中补上对应 tags。
+# Runner 要求：Linux Docker executor，且注册时挂载了宿主机 docker.sock：
+#   --docker-volumes "/var/run/docker.sock:/var/run/docker.sock"
+# （无需 privileged = true，镜像构建直接发生在宿主机 Docker 上，自动复用宿主机镜像加速与缓存。）
+# 若 Runner 有专属 tag 限制，请在下方各 job 中补上对应 tags；若使用 shell executor，删除 image 行并在宿主机安装 docker CLI。
 
 stages:
   - build
-
-variables:
-  DOCKER_TLS_CERTDIR: "/certs"
   # 默认推送到当前项目对应的 GitLab Container Registry；也可用上面的 IMAGE_PREFIX 覆盖
   IMAGE_PREFIX: "${CI_REGISTRY_IMAGE}"
   REGISTRY_HOST: "${CI_REGISTRY}"
@@ -36,8 +35,6 @@ variables:
 
 .docker-build:
   image: docker:24
-  services:
-    - docker:24-dind
   before_script:
     - export LOGIN_HOST="${REGISTRY_HOST:-$CI_REGISTRY}" LOGIN_USER="${REGISTRY_USER:-$CI_REGISTRY_USER}" LOGIN_PASS="${REGISTRY_PASSWORD:-$CI_REGISTRY_PASSWORD}"
     - export IMAGE_PREFIX="${IMAGE_PREFIX:-$CI_REGISTRY_IMAGE}" PUSH_PREFIX="${IMAGE_PREFIX}"
@@ -47,8 +44,7 @@ variables:
       if [ -n "${DOCKERHUB_CNB_USER:-}" ] && [ -n "${DOCKERHUB_CNB_PASS:-}" ]; then
         printf '%s' "$DOCKERHUB_CNB_PASS" | docker login -u "$DOCKERHUB_CNB_USER" --password-stdin docker.cnb.cool
       fi
-    - |
-      i=0; until docker info >/dev/null 2>&1; do i=$((i+1)); if [ "$i" -gt 30 ]; then echo "docker daemon not ready"; exit 1; fi; sleep 2; done
+    - docker info >/dev/null
 
 build-octop-corp-image:
   extends: .docker-build
