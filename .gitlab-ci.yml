@@ -1,0 +1,115 @@
+# GitLab CI：Octop 企业版镜像 + corp-portal 镜像自动构建
+#
+# 触发规则与 CNB 的 .cnb.yml 对齐：
+#   - 推送 main：按文件变更路径分别触发 octop 企业镜像 / corp-portal 镜像构建
+#   - 推送 v* 标签：额外构建 PostgreSQL(pgvector) 镜像，并打上版本标签
+#
+# 镜像仓库默认使用 GitLab 自带的 Container Registry（$CI_REGISTRY / $CI_REGISTRY_IMAGE，
+# 用户名密码 GitLab 会自动注入为 $CI_REGISTRY_USER / $CI_REGISTRY_PASSWORD）。
+# 如果 GitLab 未开启自带镜像库、要改用 Harbor 等外部仓库，在项目：
+#   Settings -> CI/CD -> Variables 添加以下变量即可：
+#     REGISTRY_HOST       登录地址（如 harbor.corp.local）
+#     REGISTRY_USER       用户名（覆盖默认的 CI_REGISTRY_USER）
+#     REGISTRY_PASSWORD   密码/机器人令牌（勾选 Masked）
+#     IMAGE_PREFIX        镜像推送前缀（含仓库地址与命名空间，如 harbor.corp.local/octop）
+#     DOCKERHUB_CNB_USER / DOCKERHUB_CNB_PASS（可选）CNB 基础镜像 docker.cnb.cool 拉取凭据
+#
+# Runner 要求：Linux Docker executor 且 config.toml 中 privileged = true（用于 docker:dind）。
+# 若 Runner 有专属 tag 限制，请在下方各 job 中补上对应 tags。
+
+stages:
+  - build
+
+variables:
+  DOCKER_TLS_CERTDIR: "/certs"
+  # 默认推送到当前项目对应的 GitLab Container Registry；也可用上面的 IMAGE_PREFIX 覆盖
+  IMAGE_PREFIX: "${CI_REGISTRY_IMAGE}"
+  REGISTRY_HOST: "${CI_REGISTRY}"
+  REGISTRY_USER: "${CI_REGISTRY_USER}"
+  REGISTRY_PASSWORD: "${CI_REGISTRY_PASSWORD}"
+  # 国内镜像加速（与 .cnb.yml 保持一致）
+  PIP_INDEX_URL: "https://mirrors.cloud.tencent.com/pypi/simple"
+  PIP_TRUSTED_HOST: "mirrors.cloud.tencent.com"
+  NPM_REGISTRY: "https://mirrors.cloud.tencent.com/npm/"
+  APT_MIRROR: "mirrors.cloud.tencent.com"
+  DOCKER_BUILDKIT: "1"
+
+.docker-build:
+  image: docker:24
+  services:
+    - docker:24-dind
+  before_script:
+    - export LOGIN_HOST="${REGISTRY_HOST:-$CI_REGISTRY}" LOGIN_USER="${REGISTRY_USER:-$CI_REGISTRY_USER}" LOGIN_PASS="${REGISTRY_PASSWORD:-$CI_REGISTRY_PASSWORD}"
+    - export IMAGE_PREFIX="${IMAGE_PREFIX:-$CI_REGISTRY_IMAGE}" PUSH_PREFIX="${IMAGE_PREFIX}"
+    - printf '%s' "$LOGIN_PASS" | docker login -u "$LOGIN_USER" --password-stdin "$LOGIN_HOST"
+    - |
+      # 若配置了 CNB 基础镜像拉取凭据，则登录 docker.cnb.cool 便于拉基础镜像
+      if [ -n "${DOCKERHUB_CNB_USER:-}" ] && [ -n "${DOCKERHUB_CNB_PASS:-}" ]; then
+        printf '%s' "$DOCKERHUB_CNB_PASS" | docker login -u "$DOCKERHUB_CNB_USER" --password-stdin docker.cnb.cool
+      fi
+    - |
+      i=0; until docker info >/dev/null 2>&1; do i=$((i+1)); if [ "$i" -gt 30 ]; then echo "docker daemon not ready"; exit 1; fi; sleep 2; done
+
+build-octop-corp-image:
+  extends: .docker-build
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"
+      changes:
+        - src/**/*
+        - dashboard/**/*
+        - plugins/corp-mcp-oauth-ext/**/*
+        - deploy/docker/Dockerfile
+        - deploy/docker/docker-entrypoint.sh
+        - deploy/docker/bake-desktop.sh
+        - deploy/corp/Dockerfile
+        - pyproject.toml
+        - uv.lock
+        - .gitlab-ci.yml
+    - when: manual
+      allow_failure: true
+  script:
+    - export PUSH_PREFIX="${IMAGE_PREFIX}"
+    - docker build -f deploy/docker/Dockerfile --build-arg OCTOP_IMAGE_VARIANT=full --build-arg NODE_MAX_OLD_SPACE_SIZE=4096 --build-arg PIP_INDEX_URL="$PIP_INDEX_URL" --build-arg PIP_TRUSTED_HOST="$PIP_TRUSTED_HOST" --build-arg NPM_REGISTRY="$NPM_REGISTRY" --build-arg APT_MIRROR="$APT_MIRROR" -t octop-base:local .
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        VER_TAG="$CI_COMMIT_TAG"
+      else
+        VER_TAG="corp-${CI_COMMIT_SHORT_SHA}"
+      fi
+      docker build --pull=false -f deploy/corp/Dockerfile --build-arg OCTOP_BASE_IMAGE=octop-base:local --build-arg PIP_INDEX_URL="$PIP_INDEX_URL" -t "${PUSH_PREFIX}:latest" -t "${PUSH_PREFIX}:${VER_TAG}" .
+    - docker push "${PUSH_PREFIX}:latest"
+    - docker push "${PUSH_PREFIX}:${VER_TAG}"
+
+build-corp-portal-image:
+  extends: .docker-build
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main"
+      changes:
+        - services/corp-portal/Dockerfile
+        - services/corp-portal/pyproject.toml
+        - services/corp-portal/corp_portal/**/*
+        - .gitlab-ci.yml
+    - when: manual
+      allow_failure: true
+  script:
+    - export PUSH_PREFIX="${IMAGE_PREFIX}"
+    - |
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        VER_TAG="$CI_COMMIT_TAG"
+      else
+        VER_TAG="${CI_COMMIT_SHORT_SHA}"
+      fi
+      docker build -f services/corp-portal/Dockerfile --build-arg PIP_INDEX_URL="$PIP_INDEX_URL" -t "${PUSH_PREFIX}/corp-portal:latest" -t "${PUSH_PREFIX}/corp-portal:${VER_TAG}" .
+    - docker push "${PUSH_PREFIX}/corp-portal:latest"
+    - docker push "${PUSH_PREFIX}/corp-portal:${VER_TAG}"
+
+build-postgres-image:
+  extends: .docker-build
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  script:
+    - docker build -f deploy/docker/postgres/Dockerfile -t "${IMAGE_PREFIX}/octop-postgres:${CI_COMMIT_TAG}" -t "${IMAGE_PREFIX}/octop-postgres:latest" deploy/docker/postgres
+    - docker push "${IMAGE_PREFIX}/octop-postgres:${CI_COMMIT_TAG}"
+    - docker push "${IMAGE_PREFIX}/octop-postgres:latest"
