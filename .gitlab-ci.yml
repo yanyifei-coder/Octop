@@ -1,11 +1,11 @@
 # GitLab CI：只运行测试（不构建、不推送 Docker 镜像）
-# 覆盖范围：
-#   1. backend-test     ：Octop 后端 pytest（跳过 live 外部服务和 slow 慢测试，与 make test-fast 一致）
-#   2. corp-portal-test ：services/corp-portal 的独立单元测试
-#   3. frontend-test    ：dashboard 前端 vitest 单元测试（npm test）
 #
-# 每次 push 到任意分支都会触发。任务在普通 Python / Node 容器内运行，
-# 无需 docker.sock、无需 privileged、无需配置镜像仓库变量。
+# 日常开发只改 corp-portal：
+#   - corp-portal-test ：每次 push 自动运行（轻量、快速）
+#   - backend-test     ：上游 Octop 后端全量单元测试，默认不自动跑，需要时在流水线页面手动点 ▶ 执行
+#   - frontend-test    ：前端 vitest 测试，默认不自动跑，需要时手动点 ▶ 执行
+#
+# 所有任务在普通 Python / Node 容器内运行，无需 docker.sock、无需配置镜像仓库变量。
 
 workflow:
   rules:
@@ -18,14 +18,32 @@ variables:
   PIP_INDEX_URL: "https://mirrors.cloud.tencent.com/pypi/simple"
   UV_INDEX_URL: "https://mirrors.cloud.tencent.com/pypi/simple"
   NPM_REGISTRY: "https://mirrors.cloud.tencent.com/npm/"
-  # 强制 uv 使用镜像内自带的 Python，不去 GitHub 下载 Python
   UV_PYTHON: "python3"
   UV_PYTHON_DOWNLOADS: "0"
 
-# 后端测试：Python 3.12 + uv
+# 默认自动跑：corp-portal 独立单元测试
+corp-portal-test:
+  stage: test
+  image: python:3.12-slim
+  cache:
+    key:
+      files:
+        - services/corp-portal/pyproject.toml
+    paths:
+      - .pip-cache
+  before_script:
+    - pip install --cache-dir "$CI_PROJECT_DIR/.pip-cache" -i "$PIP_INDEX_URL" ./services/corp-portal pytest pytest-asyncio httpx
+  script:
+    - pytest -c services/corp-portal/pyproject.toml -o asyncio_mode=auto -q --tb=short services/corp-portal/tests
+
+# 手动任务：上游 Octop 后端测试（需时较长，需要时在 GitLab 流水线页面手动触发）
 backend-test:
   stage: test
   image: python:3.12-slim
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push"
+      when: manual
+      allow_failure: true
   variables:
     UV_CACHE_DIR: "$CI_PROJECT_DIR/.uv-cache"
   cache:
@@ -45,19 +63,14 @@ backend-test:
   script:
     - uv run --no-sync pytest -q --tb=short -m "not live and not slow"
 
-# corp-portal 服务自身单元测试
-corp-portal-test:
-  stage: test
-  image: python:3.12-slim
-  before_script:
-    - pip install --no-cache-dir -i "$PIP_INDEX_URL" ./services/corp-portal pytest pytest-asyncio httpx
-  script:
-    - pytest -c services/corp-portal/pyproject.toml -o asyncio_mode=auto -q --tb=short services/corp-portal/tests
-
-# 前端测试：Node 20 + vitest
+# 手动任务：前端 vitest 测试（需要时在流水线页面手动触发）
 frontend-test:
   stage: test
   image: node:20-slim
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push"
+      when: manual
+      allow_failure: true
   cache:
     key:
       files:
