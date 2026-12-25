@@ -480,3 +480,24 @@ hotfix/* ──PR──► main (+ tag) and ──PR──► develop
 - Lead with the conclusion, then details; write complete sentences, not telegraphic fragments.
 - When marking work done, include verification commands and results (or explain why they were not run).
 - Do not pile on unrelated follow-ups; mention out-of-scope issues briefly, do not expand scope unilaterally.
+
+## 12. 企业定制目录与平台分工（本地企业层，非上游）
+
+<!-- ENTERPRISE-LOCAL:START -->
+本仓库基于上游 `TencentCloud/Octop` 二次集成，以下目录/文件为**企业本地新增或修改**，不属于上游源码；修改时不要按上游结构清理，合并上游时以本段为准避免冲突。
+
+| 路径 | 用途 |
+| --- | --- |
+| `services/corp-portal/` | 独立 BFF 容器：钉钉 → 标准 OIDC 桥接（`corp_portal/oidc_bridge.py`）、登录时静默换票注入员工私有 MCP（`Authorization: Bearer`）、企业 MCP 模板存储与 `/api/corp/*`；`tests/` 为其单元测试。 |
+| `plugins/corp-mcp-oauth-ext/` | 进程内服务端扩展（`octop.extensions` entry point，pip 装进 `/app/.venv`）：管理员统一配置 OAuth MCP 模板、员工一键授权入口；与 `corp-portal` 是两套不同机制。 |
+| `deploy/corp/` | 企业部署层：`docker-compose.standalone.yml`（**标准启动方式**，Nginx + corp-portal + Octop + PostgreSQL）、`nginx.conf`、`Dockerfile`（官方镜像叠企业扩展）、`README.md`（部署说明）、`.env.example`；`docker-compose.yml` / `ext/` 为旧模式存档。 |
+| `examples/corp-official-theme/`（及 `.zip`）、`examples/corp-mcp-oauth-installer/`（及 `.zip`） | 企业主题包（侧边栏「企业服务授权」入口）与安装器插件包。 |
+| `examples/test-oauth-mcp/` | 支持钉钉换票的测试 MCP Server（`POST /oauth/exchange-dingtalk`），用于验证 `corp-portal` 静默换票契约。 |
+| `docs/enterprise-harness-plan.md` | 企业架构设计文档：第 4 节沙箱后端选型（Docker / E2B / CubeSandbox）、第 8 节钉钉一次登录免二次授权 MCP 方案。 |
+| `docs/corp-ext-standalone-plan.md` | 独立容器 BFF 方案补充文档。 |
+| `.cnb.yml` | CNB CI：**镜像构建以 CNB 为准**，推 `main` 按路径变更自动构建企业版 Octop 镜像与 `corp-portal` 镜像并推送到 CNB 制品库（`docker.cnb.cool/yyf_test/octop`）。 |
+| `.gitlab-ci.yml` | GitLab CI：**只跑测试、不构建镜像**；`corp-portal-test` 自动执行，`backend-test` / `frontend-test` 为手动任务。 |
+
+**平台分工**：本地 `main` 各自手动推送；CNB（`https://cnb.cool/yyf_test/Octop`）负责构建并托管镜像，GitLab（`http://192.168.180.62:8848/openclaw/octop`）负责跑 `corp-portal` 单元测试（Runner 标签 `octop`，部署在 `hqt-server141`），GitHub（`https://github.com/fly-yan/Octop`）作为代码镜像；上游 `TencentCloud/Octop` 的更新通过合并进 `main` 同步。
+<!-- ENTERPRISE-LOCAL:END -->
+
